@@ -7760,11 +7760,13 @@ mod tests {
         let outline = vec![
             OutlineItem {
                 title: "Introduction".into(),
+                label: "Introduction".into(),
                 page: 0,
                 depth: 0,
             },
             OutlineItem {
                 title: "Methods".into(),
+                label: "Methods".into(),
                 page: 2,
                 depth: 0,
             },
@@ -7883,16 +7885,19 @@ mod tests {
         vec![
             OutlineItem {
                 title: "Introduction".into(),
+                label: "1 Introduction".into(),
                 page: 0,
                 depth: 0,
             },
             OutlineItem {
                 title: "Background".into(),
+                label: "1.1 Background".into(),
                 page: 4,
                 depth: 1,
             },
             OutlineItem {
                 title: "Results".into(),
+                label: "2 Results".into(),
                 page: 9,
                 depth: 0,
             },
@@ -8098,6 +8103,7 @@ mod tests {
         }];
         let outline = vec![OutlineItem {
             title: "vex".into(),
+            label: "vex".into(),
             page: 0,
             depth: 0,
         }];
@@ -8132,6 +8138,7 @@ mod tests {
 
         let replacement_outline = vec![OutlineItem {
             title: "zib".into(),
+            label: "zib".into(),
             page: 2,
             depth: 0,
         }];
@@ -8286,11 +8293,13 @@ mod tests {
         let outline = vec![
             OutlineItem {
                 title: "Introduction".into(),
+                label: "Introduction".into(),
                 page: 2,
                 depth: 0,
             },
             OutlineItem {
                 title: "Project links".into(),
+                label: "Project links".into(),
                 page: 3,
                 depth: 0,
             },
@@ -8660,12 +8669,101 @@ mod tests {
     }
 
     #[test]
+    fn outline_start_index_prefers_the_closest_page_over_tree_order() {
+        let items: Vec<_> = [0, 8, 2, 8]
+            .into_iter()
+            .map(|page| OutlineItem {
+                title: "zib".into(),
+                label: "zib".into(),
+                page,
+                depth: 0,
+            })
+            .collect();
+
+        assert_eq!(outline_start_index(&items[..3], 8), 1);
+        assert_eq!(outline_start_index(&items[..3], 5), 2);
+        assert_eq!(outline_start_index(&items, 9), 3);
+    }
+
+    #[test]
     fn filter_outline_matches_titles_and_passes_all_when_empty() {
         let items = outline_fixture();
 
         assert_eq!(filter_outline(&items, ""), vec![0, 1, 2]);
         assert_eq!(filter_outline(&items, "result"), vec![2]);
         assert!(filter_outline(&items, "zzz").is_empty());
+    }
+
+    fn labeled_outline() -> Vec<OutlineItem> {
+        [
+            ("blix", "1.1 blix", 0, 1),
+            ("7.3 drem", "7.3 drem", 4, 1),
+            ("wux", "2.2 wux", 11, 1),
+            ("frob", "3 frob", 2, 0),
+            ("zib", "4 zibzibzibzibzibzibzibzibzibzib", 11, 0),
+        ]
+        .into_iter()
+        .map(|(title, label, page, depth)| OutlineItem {
+            title: title.into(),
+            label: label.into(),
+            page,
+            depth,
+        })
+        .collect()
+    }
+
+    fn outline_rows(items: &[OutlineItem], filtered: &[usize], query: &str, width: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, 12)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                super::draw_outline(
+                    frame,
+                    items,
+                    filtered,
+                    0,
+                    0,
+                    super::PickerFilter {
+                        query,
+                        active: true,
+                    },
+                    crate::theme::TOKYO_NIGHT_MOON,
+                )
+            })
+            .expect("draw outline");
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+                row + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn outline_filters_and_draws_prebuilt_labels() {
+        let items = labeled_outline();
+
+        assert_eq!(filter_outline(&items, "2.2"), vec![2]);
+        assert_eq!(filter_outline(&items, "drem"), vec![1]);
+        // An authored number replaces, rather than recovers, the tree ordinal.
+        assert!(filter_outline(&items, "2.1").is_empty());
+
+        let rows = outline_rows(&items, &[3, 1], "", 80);
+        assert!(rows.contains("▌  3 frob"), "{rows}");
+        assert!(rows.contains("    7.3 drem"), "{rows}");
+        assert!(rows.contains(" 3 │"), "{rows}");
+        assert!(rows.contains(" 5 │"), "{rows}");
+        assert!(rows.contains(" type  filter "), "{rows}");
+        assert!(rows.contains(" esc  close "), "{rows}");
+        assert!(outline_rows(&items, &[], "zib", 80).contains(" esc  clear "));
+    }
+
+    #[test]
+    fn narrow_outline_rows_truncate_labels_before_page_numbers() {
+        let rows = outline_rows(&labeled_outline(), &[4], "", 40);
+
+        assert!(rows.contains("▌  4 zibzib"), "{rows}");
+        assert!(rows.contains("… 12 │"), "{rows}");
     }
 
     #[test]

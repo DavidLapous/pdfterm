@@ -44,6 +44,9 @@ pub type DocumentId = u64;
 #[derive(Clone, Debug)]
 pub struct OutlineItem {
     pub title: String,
+    /// The title as the outline picker shows and filters it; see
+    /// `outline_label`.
+    pub label: String,
     pub page: u32,
     pub depth: u16,
 }
@@ -1694,17 +1697,35 @@ fn run_worker(
 
 /// Reads a document's bookmark tree into a flat, depth-tagged outline in
 /// prefix (reading) order. Bookmarks without a resolvable destination page are
-/// skipped, but their children are still visited.
+/// skipped, but their children are still visited and every bookmark counts
+/// toward its siblings' tree ordinals.
 fn extract_outline(document: &PdfDocument) -> Vec<OutlineItem> {
     let mut items = Vec::new();
     if let Some(root) = document.bookmarks().root() {
-        collect_bookmarks(root, 0, &mut items);
+        collect_bookmarks(root, &mut String::new(), 0, &mut items);
     }
     items
 }
 
-fn collect_bookmarks(mut bookmark: PdfBookmark, depth: u16, items: &mut Vec<OutlineItem>) {
+/// Appends `bookmark` and its following siblings, with their subtrees, to
+/// `items`. `ordinal` holds the parent's dotted tree ordinal on entry and is
+/// extended in place, keeping traversal space proportional to depth.
+fn collect_bookmarks(
+    mut bookmark: PdfBookmark,
+    ordinal: &mut String,
+    depth: u16,
+    items: &mut Vec<OutlineItem>,
+) {
+    use std::fmt::Write as _;
+    let parent = ordinal.len();
+    let mut position = 0usize;
     loop {
+        position += 1;
+        ordinal.truncate(parent);
+        if parent > 0 {
+            ordinal.push('.');
+        }
+        let _ = write!(ordinal, "{position}");
         if let Some(page) = bookmark
             .destination()
             .and_then(|destination| destination.page_index().ok())
@@ -1716,15 +1737,35 @@ fn collect_bookmarks(mut bookmark: PdfBookmark, depth: u16, items: &mut Vec<Outl
             } else {
                 title
             };
-            items.push(OutlineItem { title, page, depth });
+            let label = outline_label(ordinal, &title);
+            items.push(OutlineItem {
+                title,
+                label,
+                page,
+                depth,
+            });
         }
         if let Some(child) = bookmark.first_child() {
-            collect_bookmarks(child, depth.saturating_add(1), items);
+            collect_bookmarks(child, ordinal, depth.saturating_add(1), items);
         }
         match bookmark.next_sibling() {
             Some(sibling) => bookmark = sibling,
             None => break,
         }
+    }
+}
+
+/// Keeps a title that starts with an authored decimal number (`7`, `7.`,
+/// `7.3 …`) verbatim and otherwise prefixes its bookmark-tree ordinal, which
+/// records position only and cannot recover missing author numbering.
+fn outline_label(ordinal: &str, title: &str) -> String {
+    let rest = title.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let numbered = title.starts_with(|c: char| c.is_ascii_digit())
+        && rest.chars().next().is_none_or(char::is_whitespace);
+    if numbered {
+        title.to_string()
+    } else {
+        format!("{ordinal} {title}")
     }
 }
 
@@ -5954,6 +5995,86 @@ mod tests {
         close_test_worker(&worker, revision);
     }
 
+    #[test]
+    fn outline_labels_follow_bookmark_order_and_keep_authored_numbers() {
+        // Preorder (depth, title, destination page); `None` bookmarks are
+        // unlinked parents that still count toward their siblings' ordinals.
+        let mut nodes = vec![
+            (0, "vorn", None),
+            (1, "blix", Some(0)),
+            (1, "", Some(1)),
+            (0, "quell", None),
+            (1, "7.3 drem", Some(1)),
+        ];
+        nodes.extend((2..8).map(|depth| (depth, "kip", Some(0))));
+        nodes.extend([(1, "wux", Some(0)), (0, "frob", Some(1))]);
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".to_string(),
+            "<< /Type /Outlines /First 6 0 R >>".to_string(),
+        ];
+        for (index, (depth, title, page)) in nodes.iter().enumerate() {
+            let later = &nodes[index + 1..];
+            let mut object = format!("<< /Title ({title})");
+            if later.first().is_some_and(|next| next.0 == depth + 1) {
+                object += &format!(" /First {} 0 R", index + 7);
+            }
+            if let Some(offset) = later
+                .iter()
+                .take_while(|next| next.0 >= *depth)
+                .position(|next| next.0 == *depth)
+            {
+                object += &format!(" /Next {} 0 R", index + 7 + offset);
+            }
+            if let Some(page) = page {
+                object += &format!(" /Dest [{} 0 R /Fit]", page + 3);
+            }
+            objects.push(object + " >>");
+        }
+
+        let _native = super::pdfium_test_lock();
+        let pdfium = super::load_pdfium(None).unwrap();
+        let document = pdfium
+            .load_pdf_from_byte_vec(synthetic_pdf(&objects), None)
+            .unwrap();
+        let items = super::extract_outline(&document);
+
+        let rows: Vec<_> = items
+            .iter()
+            .map(|item| (item.label.as_str(), item.page, item.depth))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("1.1 blix", 0, 1),
+                ("1.2 (untitled)", 1, 1),
+                ("7.3 drem", 1, 1),
+                ("2.1.1 kip", 0, 2),
+                ("2.1.1.1 kip", 0, 3),
+                ("2.1.1.1.1 kip", 0, 4),
+                ("2.1.1.1.1.1 kip", 0, 5),
+                ("2.1.1.1.1.1.1 kip", 0, 6),
+                ("2.1.1.1.1.1.1.1 kip", 0, 7),
+                ("2.2 wux", 0, 1),
+                ("3 frob", 1, 0),
+            ]
+        );
+        assert_eq!(items[0].title, "blix");
+        assert_eq!(items[1].title, "(untitled)");
+        assert_eq!(items[2].title, "7.3 drem");
+    }
+
+    #[test]
+    fn outline_label_keeps_only_leading_decimal_numbers() {
+        for title in ["7", "7.", "7.3 zib", "12.3. zib"] {
+            assert_eq!(super::outline_label("2.1", title), title);
+        }
+        assert_eq!(super::outline_label("2.1", "1D zib"), "2.1 1D zib");
+        assert_eq!(super::outline_label("4", "zib 7"), "4 zib 7");
+    }
+
     fn synthetic_bounds_pdf(
         media_box: &str,
         crop_box: &str,
@@ -5974,6 +6095,12 @@ mod tests {
             ),
             "<< /Length 0 >>\nstream\n\nendstream".to_string(),
         ];
+        synthetic_pdf(&objects)
+    }
+
+    /// Serializes numbered objects, the first being the catalog, with an xref
+    /// table.
+    fn synthetic_pdf(objects: &[String]) -> Vec<u8> {
         let mut pdf = b"%PDF-1.7\n".to_vec();
         let mut offsets = Vec::with_capacity(objects.len());
         for (index, object) in objects.iter().enumerate() {

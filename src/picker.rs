@@ -122,6 +122,9 @@ struct FilteredModalOptions<'a, T> {
     clear_theme: Option<Palette>,
     wheel: bool,
     edge: ListEdge,
+    /// Keeps the filter active from the start, so letters edit the query and
+    /// Esc clears a non-empty query before it closes the picker.
+    filter_on_open: bool,
     initial_selected: usize,
     refilter: &'a mut dyn FnMut(&str) -> Vec<usize>,
     on_escape_clear: &'a mut dyn FnMut(&[usize], usize) -> usize,
@@ -138,7 +141,7 @@ fn run_filtered_modal_picker<T>(
     let mut filtered = (opts.refilter)(&filter);
     let mut selected = opts.initial_selected;
     let mut scroll_offset = 0usize;
-    let mut filtering = false;
+    let mut filtering = opts.filter_on_open;
     with_modal_picker_terminal(output, opts.clear_theme, |terminal| {
         let mut redraw = true;
         let mut visible_height = 1;
@@ -173,16 +176,18 @@ fn run_filtered_modal_picker<T>(
                 continue;
             }
             match key.code {
-                KeyCode::Esc if filtering => {
+                KeyCode::Esc if filtering && !(opts.filter_on_open && filter.is_empty()) => {
                     let restored = (opts.on_escape_clear)(&filtered, selected);
                     filter.clear();
                     filtered = (opts.refilter)(&filter);
                     selected = filtered.iter().position(|i| *i == restored).unwrap_or(0);
                     scroll_offset = 0;
-                    filtering = false;
+                    filtering = opts.filter_on_open;
                 }
                 KeyCode::Esc => break None,
-                KeyCode::Char('/') if is_plain_key(key) => filtering = true,
+                KeyCode::Char('/') if is_plain_key(key) && !opts.filter_on_open => {
+                    filtering = true;
+                }
                 KeyCode::Enter => {
                     if let Some(choice) = (opts.on_enter)(&filtered, selected) {
                         break choice;
@@ -217,6 +222,7 @@ pub(super) fn pick_theme(
             clear_theme: None,
             wheel: false,
             edge: ListEdge::Wrap,
+            filter_on_open: false,
             initial_selected,
             refilter: &mut |filter| filter_theme_indices_lower(&lower_names, filter),
             on_escape_clear: &mut |filtered, selected| {
@@ -808,6 +814,7 @@ pub(super) fn pick_outline(
             clear_theme: Some(theme),
             wheel: true,
             edge: ListEdge::Clamp,
+            filter_on_open: true,
             initial_selected: start_index,
             refilter: &mut |filter| filter_outline_with(items, filter, &mut matcher, &mut buffer),
             on_escape_clear: &mut |_, _| start_index,
@@ -821,12 +828,14 @@ pub(super) fn pick_outline(
     )
 }
 
+/// Selects the entry with the closest destination at or before
+/// `current_page`, preferring the last one in tree order on ties.
 pub(super) fn outline_start_index(items: &[OutlineItem], current_page: u32) -> usize {
     items
         .iter()
         .enumerate()
-        .rev()
-        .find(|(_, item)| item.page <= current_page)
+        .filter(|(_, item)| item.page <= current_page)
+        .max_by_key(|(_, item)| item.page)
         .map(|(index, _)| index)
         .unwrap_or(0)
 }
@@ -846,7 +855,7 @@ fn filter_outline_with(
         .iter()
         .enumerate()
         .filter_map(|(index, item)| {
-            let haystack = crate::browser::utf32_str(&item.title, buffer);
+            let haystack = crate::browser::utf32_str(&item.label, buffer);
             pattern.score(haystack, matcher).map(|score| (index, score))
         })
         .collect();
@@ -878,12 +887,17 @@ pub(super) fn draw_outline(
         "Outline",
         filter,
         &[
-            ("j/k/wheel", "select"),
-            ("^b/^f", "page"),
-            ("g/G", "ends"),
-            ("/", "filter"),
+            ("type", "filter"),
+            ("↑/↓", "select"),
             ("enter", "jump"),
-            ("esc", if filter.active { "clear" } else { "close" }),
+            (
+                "esc",
+                if filter.query.is_empty() {
+                    "close"
+                } else {
+                    "clear"
+                },
+            ),
         ],
         None,
         theme,
@@ -903,14 +917,18 @@ pub(super) fn draw_outline(
                 .bg(row_bg(colors, is_selected));
             let indent = "  ".repeat(usize::from(item.depth).min(6) + 1);
             let page_label = format!(" {} ", item.page + 1);
+            let page_width = page_label.len();
+            let label_width = width.saturating_sub(1 + indent.len() + page_width);
             let mut line = Line::from(vec![
                 Span::styled(if is_selected { "▌" } else { " " }, style.fg(colors.accent)),
                 Span::styled(indent, style),
-                Span::styled(item.title.clone(), style.add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    truncate_right(&item.label, label_width),
+                    style.add_modifier(Modifier::BOLD),
+                ),
             ]);
             let used = line.width();
-            let page_width = page_label.chars().count();
-            if used + page_width < width {
+            if used + page_width <= width {
                 let page_style = if is_selected {
                     style
                 } else {

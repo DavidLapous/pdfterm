@@ -45,7 +45,7 @@ Press `?` for the full list in the viewer.
 | `0` | Reset zoom |
 | `i` | Polaris-style dark mode |
 | `p` | Render timings |
-| `t` / `T` | Outline / theme for this session |
+| `t` / `T` | Outline (type to filter) / theme for this session |
 | `y` | Copy this page's text (OSC 52) |
 | `Enter` / `L` | Link list / link list with highlights |
 | `b` | Back from the last internal link |
