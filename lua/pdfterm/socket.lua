@@ -269,6 +269,19 @@ function M.listen(path, on_location)
       end
     end
     clients[finish] = true
+    -- One reply, after dispatch: success means the callback placed the cursor.
+    -- A failed write means the viewer already gave up on this request.
+    local function respond(failure)
+      if done then return end
+      -- Like the viewer's own replies, 512 characters fit 4096 bytes once escaped.
+      local reply = failure and vim.fn.strchars(failure) > 512
+          and vim.fn.strcharpart(failure, 0, 512) .. '…'
+        or failure
+      local sent = client:write(vim.json.encode({ ok = failure == nil, error = reply }), function()
+        finish(failure)
+      end)
+      if not sent then finish(failure) end
+    end
     timer:start(1000, 0, function()
       finish('request timed out')
     end)
@@ -285,15 +298,10 @@ function M.listen(path, on_location)
           if size == 0 then finish(); return end
           local decoded, location = pcall(vim.json.decode, table.concat(chunks))
           if not decoded or type(location) ~= 'table' then
-            finish('invalid inverse-search JSON request')
-            return
-          end
-          if location.action ~= nil then
-            finish('unsupported editor action')
-            return
-          end
-          finish()
-          if
+            respond('invalid inverse-search JSON request')
+          elseif location.action ~= nil then
+            respond('unsupported editor action')
+          elseif
             not absolute_path(location.file)
             or type(location.line) ~= 'number'
             or location.line < 1
@@ -303,12 +311,10 @@ function M.listen(path, on_location)
             or location.byte_column % 1 ~= 0
             or not document_context(location)
           then
-            vim.notify('pdfterm: invalid inverse-search JSON location', vim.log.levels.ERROR)
+            respond('invalid inverse-search JSON location')
           else
             local call_ok, call_error = pcall(on_location, location)
-            if not call_ok then
-              vim.notify('pdfterm: ' .. tostring(call_error), vim.log.levels.ERROR)
-            end
+            respond(not call_ok and tostring(call_error) or nil)
           end
         end)
       else

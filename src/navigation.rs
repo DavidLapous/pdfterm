@@ -68,6 +68,7 @@ pub(crate) struct PendingInverse {
     pub request_id: u64,
     pub revision: DocumentRevision,
     pub operation: Operation,
+    pub glyph: Option<crate::pdf::CellGlyph>,
 }
 impl Drop for PendingInverse {
     fn drop(&mut self) {
@@ -80,6 +81,8 @@ pub(crate) struct InverseTask {
     pub revision: DocumentRevision,
     pub page: u32,
     pub click: ResolvedClick,
+    /// The clicked cell's glyph point, for word-precise cell clicks.
+    pub glyph: Option<synctex::InversePoint>,
     pub word_precision: bool,
     pub radius: u32,
     pub editor: Editor,
@@ -116,15 +119,32 @@ impl InverseTask {
         let mut result = if let Some(endpoint) = &self.inverse_search {
             crate::typst::resolve_inverse(endpoint, self.revision.pdf, point, &self.operation)?
         } else {
-            synctex::resolve_inverse_with_cache(
-                &self.path,
-                point,
-                word,
-                self.radius,
-                &self.operation,
-                self.best_guess,
-                cache,
-            )?
+            let mut cache = cache;
+            let mut resolve = |point| {
+                synctex::resolve_inverse_with_cache(
+                    &self.path,
+                    point,
+                    word,
+                    self.radius,
+                    &self.operation,
+                    self.best_guess,
+                    cache.as_deref_mut(),
+                )
+            };
+            // A point inside the cell's selected glyph may only add that word's
+            // precise match; otherwise the raw pointer keeps the line anchor.
+            let glyph = word
+                .and(self.glyph)
+                .map(|glyph| synctex::InversePoint {
+                    page: point.page,
+                    ..glyph
+                })
+                .and_then(|glyph| resolve(glyph).ok())
+                .filter(|result| result.location.precise);
+            match glyph {
+                Some(result) => result,
+                None => resolve(point)?,
+            }
         };
         if self.inverse_search.is_none()
             && self.word_precision
@@ -288,6 +308,7 @@ mod tests {
                     },
                     text: Ok(None),
                 },
+                glyph: None,
                 word_precision: false,
                 radius: 4,
                 editor: Editor::Socket {
@@ -419,6 +440,15 @@ mod tests {
         let delivered = InverseHarness::read(&mut editor);
         assert_eq!(delivered["file"].as_str(), source.to_str());
         assert_eq!(delivered["line"].as_u64(), Some(37));
+        // Navigation completes only once the editor acknowledges the cursor.
+        assert!(
+            worker
+                .replies
+                .recv_timeout(Duration::from_millis(20))
+                .is_err()
+        );
+        editor.write_all(br#"{"ok":true}"#).unwrap();
+        drop(editor);
         let reply = worker.replies.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(reply.request_id, 12);
         assert_eq!(reply.result.unwrap().location.line, 37);
@@ -628,6 +658,7 @@ mod tests {
                 },
                 text: Err("unsupported glyph encoding".into()),
             },
+            glyph: None,
             word_precision: true,
             radius: 4,
             editor: Editor::None,

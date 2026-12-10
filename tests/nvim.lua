@@ -764,41 +764,33 @@ local ok, failure = xpcall(function()
   end, 10)
   assert(#requests == 4, 'failed build opened stale output')
   vim.notify = original_notify
-  local function inverse_jump()
-    local inverse = assert(vim.uv.new_pipe(false))
-    inverse:connect(config.editor.path, function(error)
-      assert(not error, error)
-      inverse:write(vim.json.encode({ file = source, line = 4, byte_column = 6 }), function()
-        inverse:shutdown(function()
-          inverse:close()
-        end)
-      end)
+  -- The listener replies once, only after the adapter placed the cursor.
+  local function inverse_request(location)
+    local reply
+    require('pdfterm.socket').request(config.editor.path, vim.json.encode(location), function(error, _, value)
+      reply = { error = error, value = value, file = vim.api.nvim_buf_get_name(0), cursor = vim.api.nvim_win_get_cursor(0) }
+    end, 5000)
+    wait(function()
+      return reply ~= nil
     end)
+    assert(not reply.error and reply.value.ok == true, vim.inspect(reply))
+    assert(vim.deep_equal(reply.cursor, { location.line, location.byte_column }), vim.inspect(reply))
+    return reply
+  end
+  local function inverse_jump()
+    inverse_request({ file = source, line = 4, byte_column = 6 })
   end
   inverse_jump()
-  wait(function()
-    return vim.api.nvim_win_get_cursor(0)[1] == 4
-  end)
-  assert(vim.api.nvim_win_get_cursor(0)[2] == 6)
   local exact_source = directory .. '/exact.tex'
   local backup_source = directory .. '/exact.tex.bak'
   vim.fn.writefile({ 'line one', 'line two' }, exact_source)
   vim.fn.writefile({ 'backup one', 'backup two' }, backup_source)
   local backup_buf = vim.fn.bufadd(backup_source)
   vim.fn.bufload(backup_buf)
-  local exact_inverse = assert(vim.uv.new_pipe(false))
-  exact_inverse:connect(config.editor.path, function(error)
-    assert(not error, error)
-    exact_inverse:write(vim.json.encode({ file = exact_source, line = 2, byte_column = 5 }), function()
-      exact_inverse:shutdown(function()
-        exact_inverse:close()
-      end)
-    end)
-  end)
-  wait(function()
-    return vim.api.nvim_buf_get_name(0) == exact_source and vim.api.nvim_win_get_cursor(0)[1] == 2
-  end)
-  assert(vim.api.nvim_win_get_cursor(0)[2] == 5, 'inverse search opened a partial-match backup buffer')
+  assert(
+    inverse_request({ file = exact_source, line = 2, byte_column = 5 }).file == exact_source,
+    'inverse search opened a partial-match backup buffer'
+  )
   vim.cmd.edit(vim.fn.fnameescape(source))
   -- The terminal selected before a slow resolver owns launch/inverse focus.
   vim.env.SSH_CONNECTION = nil

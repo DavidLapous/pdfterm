@@ -336,9 +336,7 @@ local function show_source(buffer)
 end
 
 local function inverse(location)
-  if exiting then
-    return
-  end
+  assert(not exiting, 'pdfterm: editor is exiting')
   local buffer = vim.fn.bufadd(location.file)
   local window = show_source(buffer)
   assert(vim.api.nvim_win_get_buf(window) == buffer, 'pdfterm: source activation selected a different buffer')
@@ -346,6 +344,7 @@ local function inverse(location)
   local line = math.max(1, math.min(location.line, total_lines))
   local text = vim.api.nvim_buf_get_lines(buffer, line - 1, line, false)[1] or ''
   vim.api.nvim_win_set_cursor(window, { line, math.min(location.byte_column, #text) })
+  local placed = vim.api.nvim_win_get_cursor(window)
   local boundary_warn = (location.line < 1 or location.line > total_lines)
     and string.format('inverse target line %d is outside buffer bounds (1..%d)', location.line, total_lines)
     or nil
@@ -371,6 +370,13 @@ local function inverse(location)
     vim.cmd('normal! zvzz')
   end)
   vim.api.nvim_set_current_win(window)
+  -- Entering the window runs user autocmds; only a cursor they kept is placed.
+  assert(
+    vim.api.nvim_win_is_valid(window)
+      and vim.api.nvim_win_get_buf(window) == buffer
+      and vim.deep_equal(vim.api.nvim_win_get_cursor(window), placed),
+    'pdfterm: window events moved the inverse-search cursor'
+  )
   if (options or setup_options).focus_on_inverse then
     if remote_session() or not M._source_terminal then
       notify(

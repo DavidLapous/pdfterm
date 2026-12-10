@@ -428,7 +428,7 @@ pub(crate) fn exchange<T: serde::de::DeserializeOwned>(
     read_json_reply(&mut stream, kind, operation)
 }
 
-fn request_reply(
+pub(crate) fn request_reply(
     socket: &str,
     bytes: &[u8],
     kind: &str,

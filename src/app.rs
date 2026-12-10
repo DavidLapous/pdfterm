@@ -1549,7 +1549,7 @@ impl App {
                     let target = (target.visible.key, target.visible.hit);
                     self.label_query = None;
                     self.reset_label_matches(output)?;
-                    self.begin_inverse_at(target.0, target.1, self.viewport()?, output)?;
+                    self.begin_inverse_at(target.0, target.1, None, self.viewport()?, output)?;
                 } else if self
                     .label_matches
                     .iter()
@@ -5398,15 +5398,16 @@ impl App {
         let Some((frame, placement, image_top)) = self.page_at_mouse(mouse, viewport) else {
             return Ok(());
         };
-        let Some(pixel) = source_pixel_at_cell(placement, image_top, &frame, mouse) else {
+        let Some((pixel, cell)) = source_pixel_at_cell(placement, image_top, &frame, mouse) else {
             return Ok(());
         };
-        self.begin_inverse_at(frame.key, pixel, viewport, output)
+        self.begin_inverse_at(frame.key, pixel, Some(cell), viewport, output)
     }
     fn begin_inverse_at(
         &mut self,
         key: RenderKey,
         pixel: (u32, u32),
+        cell: Option<crate::pdf::PixelRect>,
         viewport: Viewport,
         output: &mut impl Write,
     ) -> Result<(), AppError> {
@@ -5423,15 +5424,18 @@ impl App {
         };
         let request_id = self.navigation.next_request_id;
         self.navigation.next_request_id = request_id.wrapping_add(1);
+        // Only word-precise queries use the cell's glyph point.
+        let cell = cell.filter(|_| self.viewer.word_precision);
         self.navigation.inverse = Some(PendingInverse {
             revision: frame.revision,
             operation: crate::process::Operation::default(),
             document_id: key.document_id,
             page: key.page,
             request_id,
+            glyph: self
+                .worker
+                .page_cell(frame.revision, request_id, pixel.0, pixel.1, cell, key),
         });
-        self.worker
-            .page_point(frame.revision, request_id, pixel.0, pixel.1, key);
         self.draw_status(output, viewport, "inverse search: resolving location...")?;
         Ok(())
     }
@@ -5466,6 +5470,10 @@ impl App {
                 revision: pending.revision,
                 page: pending.page,
                 click: resolved,
+                glyph: pending
+                    .glyph
+                    .as_ref()
+                    .and_then(|glyph| glyph.get().copied()),
                 word_precision: self.viewer.word_precision,
                 radius: self.viewer.source_context_lines as u32,
                 editor: self.editor.clone(),
@@ -5586,19 +5594,28 @@ fn write_clipboard_osc52(output: &mut impl Write, text: &str) -> io::Result<()> 
     output.flush()
 }
 
+/// The center and visible source pixels of the clicked cell.
 fn source_pixel_at_cell(
     placement: ImagePlacement,
     image_top: u16,
     frame: &Frame,
     mouse: MouseEvent,
-) -> Option<(u32, u32)> {
+) -> Option<((u32, u32), crate::pdf::PixelRect)> {
     let cell = placement.source_cell(
         mouse.column,
         mouse.row.checked_sub(image_top)?,
         frame.width,
         frame.height,
     )?;
-    Some((cell.x + cell.width / 2, cell.y + cell.height / 2))
+    Some((
+        (cell.x + cell.width / 2, cell.y + cell.height / 2),
+        crate::pdf::PixelRect {
+            left: cell.x,
+            top: cell.y,
+            right: cell.x + cell.width,
+            bottom: cell.y + cell.height,
+        },
+    ))
 }
 
 fn link_at_cell(
@@ -6281,7 +6298,15 @@ mod tests {
         assert_eq!(frame.key.page, 1);
         assert_eq!(
             super::source_pixel_at_cell(placement, top, &frame, mouse),
-            Some((5, 2))
+            Some((
+                (5, 2),
+                crate::pdf::PixelRect {
+                    left: 0,
+                    top: 0,
+                    right: 10,
+                    bottom: 5,
+                }
+            ))
         );
         let tiny = super::ImagePlacement {
             left: 2,
@@ -6300,7 +6325,15 @@ mod tests {
         let tiny_mouse = crossterm::event::MouseEvent { column: 2, ..mouse };
         assert_eq!(
             super::source_pixel_at_cell(tiny, mouse.row, &frame, tiny_mouse),
-            Some((159, 119))
+            Some((
+                (159, 119),
+                crate::pdf::PixelRect {
+                    left: 159,
+                    top: 119,
+                    right: 160,
+                    bottom: 120,
+                }
+            ))
         );
         let outside = crossterm::event::MouseEvent { column: 3, ..mouse };
         assert_eq!(
@@ -6500,7 +6533,7 @@ mod tests {
         app.link_picker = Some(LinkPickerState::new(1));
         app.tab_mut().cache.clear();
         let mut output = Vec::new();
-        app.begin_inverse_at(key, (80, 60), viewport, &mut output)
+        app.begin_inverse_at(key, (80, 60), None, viewport, &mut output)
             .unwrap();
         let inverse = app.navigation.inverse.as_ref().unwrap();
         assert_eq!(inverse.page, 1);
@@ -6509,7 +6542,7 @@ mod tests {
         app.navigation.inverse = None;
         app.visible_page = None;
         output.clear();
-        app.begin_inverse_at(key, (80, 60), viewport, &mut output)
+        app.begin_inverse_at(key, (80, 60), None, viewport, &mut output)
             .unwrap();
         assert!(app.navigation.inverse.is_none());
     }

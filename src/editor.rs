@@ -67,14 +67,13 @@ impl Editor {
         operation.check()?;
         match self {
             Self::None => Ok(()),
-            Self::Socket { path } => {
-                let mut stream = crate::ipc::connect(path, operation)?;
-                crate::ipc::send(
-                    &mut stream,
-                    &serde_json::to_vec(&EditorLocation { location, warning })?,
-                    operation,
-                )
-            }
+            // The editor replies once it has placed the cursor, or with its error.
+            Self::Socket { path } => crate::ipc::request_reply(
+                path,
+                &serde_json::to_vec(&EditorLocation { location, warning })?,
+                "editor",
+                operation,
+            ),
             Self::Command { argv } => {
                 validate_command_head(argv)?;
                 let arguments = argv[1..]
@@ -138,6 +137,88 @@ fn expand(template: &str, location: &SourceLocation) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_delivery_returns_only_the_editor_reply() {
+        use std::io::{Read, Write};
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("editor.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let editor = Editor::Socket {
+            path: path.to_str().unwrap().into(),
+        };
+        let location = SourceLocation {
+            file: "/zib/vex.tex".into(),
+            line: 3,
+            byte_column: 2,
+            column: 3,
+            column_char: 3,
+            precise: true,
+        };
+        for reply in [
+            Some(r#"{"ok":true}"#),
+            Some(r#"{"ok":false,"error":"synthetic callback rejected"}"#),
+            None,
+        ] {
+            let (sent, result) = channel();
+            let client = {
+                let (editor, location) = (editor.clone(), location.clone());
+                std::thread::spawn(move || {
+                    let operation = Operation::new(Duration::from_secs(5));
+                    sent.send(editor.deliver(&location, &operation, None))
+                        .unwrap();
+                })
+            };
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+            assert_eq!(
+                (request["line"].as_u64(), request["byte_column"].as_u64()),
+                (Some(3), Some(2))
+            );
+            // Nothing is reported before the editor answers.
+            assert!(matches!(
+                result.recv_timeout(Duration::from_millis(50)),
+                Err(RecvTimeoutError::Timeout)
+            ));
+            if let Some(reply) = reply {
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+            drop(stream);
+            let result = result.recv_timeout(Duration::from_secs(5)).unwrap();
+            client.join().unwrap();
+            match reply {
+                Some(r#"{"ok":true}"#) => result.unwrap(),
+                Some(_) => assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "synthetic callback rejected"
+                ),
+                // An editor that exits before replying never acknowledges.
+                None => assert!(result.is_err()),
+            }
+        }
+        // A silent editor is bounded by the navigation operation, and a
+        // superseding click cancels the wait.
+        let error = editor
+            .deliver(&location, &Operation::new(Duration::from_millis(100)), None)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop(listener.accept().unwrap());
+        let operation = Operation::new(Duration::from_secs(5));
+        let waiting = {
+            let (editor, location, operation) =
+                (editor.clone(), location.clone(), operation.clone());
+            std::thread::spawn(move || editor.deliver(&location, &operation, None))
+        };
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.read_to_end(&mut Vec::new()).unwrap();
+        operation.cancel();
+        let error = waiting.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    }
 
     #[test]
     fn command_delivers_literal_filename_and_explicit_columns() {

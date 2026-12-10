@@ -225,7 +225,31 @@ local ok, failure = xpcall(function()
     'replaced modified buffer must keep its changes')
   assert(seen and restored == 'CursorMoved', 'only BufLeave may be ignored, and only during the swap')
 
-  print('inverse window regressions passed: unlocked/locked terminal, tab-preferring reuse, special-only split, float, WinEnter and BufLeave redirect')
+  -- 8. Entering the chosen split runs a user autocmd that moves the placed
+  -- cursor: the callback fails, so the listener never acknowledges it.
+  reset()
+  editor = vim.api.nvim_get_current_win()
+  vim.cmd('split')
+  pane = terminal(false)
+  local moved = vim.api.nvim_create_autocmd('WinEnter', {
+    callback = function()
+      if vim.api.nvim_get_current_buf() == target_buffer then vim.api.nvim_win_set_cursor(0, { 1, 0 }) end
+    end,
+  })
+  called, error = pcall(pdfterm._inverse, { file = target, line = 2, byte_column = 5, precise = true })
+  vim.api.nvim_del_autocmd(moved)
+  intact(pane)
+  assert(not called and tostring(error):find('moved the inverse-search cursor', 1, true), tostring(error))
+  assert(vim.deep_equal(vim.api.nvim_win_get_cursor(editor), { 1, 0 }))
+
+  -- 9. Once the editor is exiting, the callback fails before moving anything.
+  reset()
+  vim.api.nvim_exec_autocmds('VimLeavePre', {})
+  called, error = pcall(pdfterm._inverse, { file = target, line = 2, byte_column = 5, precise = true })
+  assert(not called and tostring(error):find('editor is exiting', 1, true), tostring(error))
+  assert(vim.api.nvim_get_current_buf() ~= target_buffer, 'exiting editor showed the source')
+
+  print('inverse window regressions passed: unlocked/locked terminal, tab-preferring reuse, special-only split, float, WinEnter and BufLeave redirect, moved cursor, exit')
 end, debug.traceback)
 
 vim.fn.delete(directory, 'rf')

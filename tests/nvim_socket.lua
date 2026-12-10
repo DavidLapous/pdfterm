@@ -105,6 +105,56 @@ local ok, failure = xpcall(function()
   end
   assert(uv.fs_rmdir(parent))
   assert(#entries(directory) == 0)
+
+  -- One EOF-framed reply per location, only after its callback returned:
+  -- rejected, invalid and exit-interrupted requests never acknowledge success.
+  local notify, notices = vim.notify, {}
+  vim.notify = function(message) notices[#notices + 1] = message end
+  local placed, mode
+  local stop
+  local long = string.rep('\1\197\188', 2500)
+  stop = socket.listen(path, function(location)
+    if mode == 'reject' then error('synthetic callback rejected', 0) end
+    if mode == 'long' then error(long, 0) end
+    if mode == 'exit' then return stop() end
+    placed = location.line
+  end)
+  closers[#closers + 1] = stop
+  local function deliver(payload)
+    local result
+    socket.request(path, payload, function(error, _, reply)
+      result = { error = error, reply = reply, placed = placed }
+    end, 2000)
+    assert(vim.wait(3000, function() return result ~= nil end, 5), 'inverse reply timed out')
+    return result
+  end
+  local location = { file = '/zib/vex.tex', line = 4, byte_column = 2 }
+  mode = 'place'
+  local result = deliver(vim.json.encode(location))
+  assert(not result.error and result.reply.ok == true and result.placed == 4, vim.inspect(result))
+  placed, mode = nil, 'reject'
+  result = deliver(vim.json.encode(location))
+  assert(result.error == 'synthetic callback rejected' and not result.placed, vim.inspect(result))
+  -- Like the viewer's own replies, 512 characters fit the 4096-byte bound escaped.
+  mode = 'long'
+  result = deliver(vim.json.encode(location))
+  assert(result.error == vim.fn.strcharpart(long, 0, 512) .. '…' and not result.placed, vim.inspect(result))
+  mode = 'place'
+  for payload, failure in pairs({
+    ['{'] = 'invalid inverse-search JSON request',
+    [vim.json.encode({ file = 'vex.tex', line = 4, byte_column = 2 })] = 'invalid inverse-search JSON location',
+    [vim.json.encode({ action = 'zib' })] = 'unsupported editor action',
+  }) do
+    result = deliver(payload)
+    assert(result.error == failure and not result.placed, vim.inspect(result))
+  end
+  mode = 'exit'
+  result = deliver(vim.json.encode(location))
+  assert(result.error and not result.placed, vim.inspect(result))
+  assert(not uv.fs_lstat(path), 'exit retained the public endpoint')
+  vim.wait(20, function() return false end)
+  vim.notify = notify
+  assert(#notices == 5 and notices[2]:find(long, 1, true), vim.inspect(notices))
 end, debug.traceback)
 uv.random = original_random
 for _, close in ipairs(closers) do pcall(close) end
