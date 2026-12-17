@@ -238,23 +238,8 @@ pub fn run(
                     content,
                     ..
                 } => app.copy_text(document_id, &content, &mut output)?,
-                WorkerMessage::PagePoint {
-                    document_id,
-                    page,
-                    request_id,
-                    revision,
-                    result,
-                } => {
-                    app.receive_page_point(
-                        SynctexClick {
-                            document_id,
-                            page,
-                            request_id,
-                            revision,
-                            result,
-                        },
-                        &mut output,
-                    )?;
+                WorkerMessage::PagePoint { request_id, result } => {
+                    app.receive_page_point(request_id, result, &mut output)?
                 }
                 WorkerMessage::SearchProgress {
                     document_id,
@@ -646,8 +631,7 @@ struct LinkPickerState {
 struct LinkPickerRowsCache {
     document_id: DocumentId,
     revision: u64,
-    links: (usize, usize),
-    outline: (usize, usize),
+    links_len: usize,
     filter: String,
     rows: Arc<LinkPickerRows>,
 }
@@ -777,15 +761,12 @@ impl LinkPickerState {
 
     fn rows(&self, document: LinkPickerDocument<'_>) -> Arc<LinkPickerRows> {
         // Index updates append links; replacing an index changes its request ID.
-        // Outlines are immutable and replaced together with document resets.
-        let links = (document.links.as_ptr() as usize, document.links.len());
-        let outline = (document.outline.as_ptr() as usize, document.outline.len());
+        // Outlines change only with document resets, which clear this cache.
         let mut cache = self.rows.borrow_mut();
         if let Some(cached) = cache.as_ref()
             && cached.document_id == document.document_id
             && cached.revision == document.revision
-            && cached.links == links
-            && cached.outline == outline
+            && cached.links_len == document.links.len()
             && cached.filter == self.filter
         {
             return Arc::clone(&cached.rows);
@@ -796,8 +777,7 @@ impl LinkPickerState {
         *cache = Some(LinkPickerRowsCache {
             document_id: document.document_id,
             revision: document.revision,
-            links,
-            outline,
+            links_len: document.links.len(),
             filter: self.filter.clone(),
             rows: Arc::clone(&rows),
         });
@@ -927,7 +907,6 @@ struct SearchPickerState {
 struct SearchPickerRowsCache {
     request_id: u64,
     matches_len: usize,
-    outline: (usize, usize),
     rows: Vec<SearchPickerDisplayRow>,
 }
 
@@ -950,13 +929,11 @@ impl SearchPickerState {
         search: &SearchState,
         outline: &[OutlineItem],
     ) -> std::cell::Ref<'_, [SearchPickerDisplayRow]> {
-        let outline_key = (outline.as_ptr() as usize, outline.len());
         {
+            // Outlines change only with document resets, which drop this picker.
             let mut cache = self.rows.borrow_mut();
             let rebuild = cache.as_ref().is_none_or(|cached| {
-                cached.request_id != search.request_id
-                    || cached.outline != outline_key
-                    || cached.matches_len > search.matches.len()
+                cached.request_id != search.request_id || cached.matches_len > search.matches.len()
             });
             if rebuild {
                 let mut rows = Vec::new();
@@ -964,7 +941,6 @@ impl SearchPickerState {
                 *cache = Some(SearchPickerRowsCache {
                     request_id: search.request_id,
                     matches_len: search.matches.len(),
-                    outline: outline_key,
                     rows,
                 });
             } else if let Some(cached) = cache.as_mut()
@@ -1089,6 +1065,32 @@ struct VisiblePage {
     image_id: u32,
 }
 
+// draw_continuous submits distinct pages in increasing order. The worker
+// appends matches in the order of those pages. Keep the cursor on a match
+// because several glyphs may belong to the same frame.
+fn matching_page(pages: &[VisiblePage], mut cursor: usize, key: RenderKey) -> Option<usize> {
+    while cursor < pages.len() && pages[cursor].frame.key.page < key.page {
+        cursor += 1;
+    }
+    if cursor < pages.len() && pages[cursor].frame.key == key {
+        Some(cursor)
+    } else {
+        None
+    }
+}
+
+// PDFium's target includes both endpoint pixels, even for a point. Kitty
+// crops are half-open. Compare before adding paint padding or clamping.
+fn target_intersects_crop(
+    (left, right, top, bottom): (i32, i32, i32, i32),
+    crop: kitty::Crop,
+) -> bool {
+    right as i64 >= crop.x as i64
+        && (left as i64) < crop.x as i64 + crop.width as i64
+        && bottom as i64 >= crop.y as i64
+        && (top as i64) < crop.y as i64 + crop.height as i64
+}
+
 fn write_page_image(
     output: &mut impl Write,
     frame: &Frame,
@@ -1152,14 +1154,6 @@ fn render_timing_status(
         + compression_ms
         + transfer_ms;
     format!("render {total_ms}ms")
-}
-
-struct SynctexClick {
-    document_id: DocumentId,
-    page: u32,
-    request_id: u64,
-    revision: crate::synctex::DocumentRevision,
-    result: Result<crate::pdf::ResolvedClick, String>,
 }
 
 impl App {
@@ -1599,75 +1593,23 @@ impl App {
         };
         let viewport = self.viewport()?;
         let document_id = self.tab().document_id;
-        let visible = self.visible_view_frames(viewport);
-        let Some((_, revision, _, _, _, _)) = visible.first().copied() else {
+        let visible = self.submitted_pages(viewport);
+        let Some(first) = visible.first() else {
             return Ok(());
         };
-        if visible
-            .iter()
-            .any(|(_, candidate_revision, _, _, _, _)| *candidate_revision != revision)
-        {
+        let revision = first.frame.revision;
+        if visible.iter().any(|page| page.frame.revision != revision) {
             return Ok(());
         }
         let keys = visible
-            .into_iter()
-            .map(|(key, _, _, _, width, height)| (key, width, height))
-            .collect::<Vec<_>>();
+            .iter()
+            .map(|page| (page.frame.key, page.frame.width, page.frame.height))
+            .collect();
         self.worker
             .find_visible(document_id, request_id, revision, query, keys)
             .map_err(AppError::Renderer)?;
         self.label_loading = true;
         self.draw_label_status(output)
-    }
-
-    fn visible_view_frames(
-        &self,
-        viewport: Viewport,
-    ) -> Vec<(
-        RenderKey,
-        crate::synctex::DocumentRevision,
-        ImagePlacement,
-        u16,
-        u32,
-        u32,
-    )> {
-        let current_key = self.render_key(viewport);
-        if self.continuous_view() {
-            self.visible_pages
-                .iter()
-                .filter(|page| same_render_view(page.frame.key, current_key))
-                .map(|page| {
-                    (
-                        page.frame.key,
-                        page.frame.revision,
-                        page.placement,
-                        page.top,
-                        page.frame.width,
-                        page.frame.height,
-                    )
-                })
-                .collect()
-        } else {
-            self.tab()
-                .cache
-                .get(&current_key)
-                .map(|frame| {
-                    vec![(
-                        current_key,
-                        frame.revision,
-                        viewport.place(
-                            frame.width,
-                            frame.height,
-                            self.tab().scroll_x.max(0) as u32,
-                            self.tab().scroll_y,
-                        ),
-                        viewport.top,
-                        frame.width,
-                        frame.height,
-                    )]
-                })
-                .unwrap_or_default()
-        }
     }
 
     fn assign_jump_labels(matches: &[VisibleMatch]) -> Option<Vec<String>> {
@@ -1729,41 +1671,35 @@ impl App {
         }
         self.label_loading = false;
         let viewport = self.viewport()?;
-        let visible = self.visible_view_frames(viewport);
-        if visible.is_empty()
-            || visible
-                .iter()
-                .any(|(_, frame_revision, _, _, _, _)| *frame_revision != revision)
-            || matches.iter().any(|matched| {
-                !visible.iter().any(|(key, frame_revision, _, _, _, _)| {
-                    *key == matched.key && *frame_revision == revision
-                })
-            })
-        {
+        let visible = self.submitted_pages(viewport);
+        if visible.is_empty() || visible.iter().any(|page| page.frame.revision != revision) {
             return Ok(());
         }
         let cell_size = viewport.cell_size();
-        matches.retain_mut(|matched| {
-            visible
-                .iter()
-                .find(|(key, _, _, _, _, _)| *key == matched.key)
-                .and_then(|(_, _, placement, top, width, height)| {
-                    visible_match_points(
-                        &matched.rects,
-                        *placement,
-                        *top,
-                        *width,
-                        *height,
-                        viewport,
-                        cell_size,
-                    )
-                })
-                .is_some_and(|(hit, anchor)| {
-                    matched.hit = hit;
-                    matched.anchor = anchor;
-                    true
-                })
-        });
+        let mut cursor = 0;
+        for matched in &mut matches {
+            let Some(index) = matching_page(visible, cursor, matched.key) else {
+                // Reject the entire stale batch before publishing any labels.
+                return Ok(());
+            };
+            cursor = index;
+            let page = &visible[index];
+            if let Some((hit, anchor)) = visible_match_points(
+                &matched.rects,
+                page.placement,
+                page.top,
+                page.frame.width,
+                page.frame.height,
+                viewport,
+                cell_size,
+            ) {
+                matched.hit = hit;
+                matched.anchor = anchor;
+            } else {
+                matched.rects.clear();
+            }
+        }
+        matches.retain(|matched| !matched.rects.is_empty());
         let Some(labels) = Self::assign_jump_labels(&matches) else {
             self.reset_label_matches(output)?;
             self.draw_status(
@@ -1797,12 +1733,8 @@ impl App {
         }
         self.label_loading = false;
         let viewport = self.viewport()?;
-        let visible = self.visible_view_frames(viewport);
-        if visible.is_empty()
-            || visible
-                .iter()
-                .any(|(_, current, _, _, _, _)| *current != revision)
-        {
+        let visible = self.submitted_pages(viewport);
+        if visible.is_empty() || visible.iter().any(|page| page.frame.revision != revision) {
             return Ok(());
         }
         self.reset_label_matches(output)?;
@@ -1826,45 +1758,22 @@ impl App {
         let mut rects = Vec::new();
         let mut badges = Vec::new();
         let cell_size = viewport.cell_size();
+        let visible = self.submitted_pages(viewport);
+        let mut cursor = 0;
         for labeled in &self.label_matches {
-            let page = self
-                .visible_pages
-                .iter()
-                .find(|page| page.frame.key == labeled.visible.key)
-                .map(|page| {
-                    (
-                        page.placement,
-                        page.top,
-                        page.frame.width,
-                        page.frame.height,
-                    )
-                })
-                .or_else(|| {
-                    self.tab().cache.get(&labeled.visible.key).map(|frame| {
-                        (
-                            viewport.place(
-                                frame.width,
-                                frame.height,
-                                self.tab().scroll_x.max(0) as u32,
-                                self.tab().scroll_y,
-                            ),
-                            viewport.top,
-                            frame.width,
-                            frame.height,
-                        )
-                    })
-                });
-            let Some((placement, top, frame_width, frame_height)) = page else {
-                continue;
+            let Some(index) = matching_page(visible, cursor, labeled.visible.key) else {
+                return Ok(None);
             };
+            cursor = index;
+            let page = &visible[index];
             let mut badge_position = None;
             let mut match_height = 0;
             for rect in &labeled.visible.rects {
                 let Some(projected) = project_match_rect(
                     rect,
-                    placement,
-                    top,
-                    (frame_width, frame_height),
+                    page.placement,
+                    page.top,
+                    (page.frame.width, page.frame.height),
                     viewport,
                     cell_size,
                 ) else {
@@ -2508,13 +2417,29 @@ impl App {
         )
     }
 
+    // A placement survives cache eviction. Only the images submitted for
+    // this viewport and view can be used for hits, labels, or acknowledgements.
+    fn submitted_pages(&self, viewport: Viewport) -> &[VisiblePage] {
+        let key = self.render_key(viewport);
+        if self.canvas_viewport != Some(viewport) || self.submitted_key != Some(key) {
+            return &[];
+        }
+        let pages = if self.visible_pages.is_empty() {
+            self.visible_page.as_slice()
+        } else {
+            &self.visible_pages
+        };
+        if pages.iter().all(|page| {
+            page.frame.revision.pdf == self.tab().revision && same_render_view(page.frame.key, key)
+        }) {
+            pages
+        } else {
+            &[]
+        }
+    }
+
     fn current_visible_page(&self, viewport: Viewport) -> Option<&VisiblePage> {
-        let page = self.visible_page.as_ref()?;
-        (self.canvas_viewport == Some(viewport)
-            && self.submitted_key == Some(self.render_key(viewport))
-            && page.frame.revision.pdf == self.tab().revision
-            && same_render_view(page.frame.key, self.render_key(viewport)))
-        .then_some(page)
+        self.submitted_pages(viewport).first()
     }
 
     fn picker_image(&self, viewport: Viewport) -> Option<LinkPickerImage> {
@@ -2525,61 +2450,45 @@ impl App {
     }
 
     fn screenshot_pages(&self, viewport: Viewport) -> io::Result<Vec<ScreenshotPage<'_>>> {
-        let unavailable =
-            || io::Error::other("viewer frame is still rendering; retry the screenshot");
-        if self.missing_visible_page.is_some()
-            || self.canvas_viewport != Some(viewport)
-            || self.submitted_key != Some(self.render_key(viewport))
-        {
-            return Err(unavailable());
+        let pages = self.submitted_pages(viewport);
+        if self.missing_visible_page.is_some() || pages.is_empty() {
+            return Err(io::Error::other(
+                "viewer frame is still rendering; retry the screenshot",
+            ));
         }
-        let mut pages = Vec::new();
-        if self.visible_pages.is_empty() {
-            let page = self
-                .current_visible_page(viewport)
-                .ok_or_else(unavailable)?;
-            pages.push(ScreenshotPage {
+        Ok(pages
+            .iter()
+            .map(|page| ScreenshotPage {
                 frame: &page.frame,
                 placement: page.placement,
                 row: page.top.saturating_sub(viewport.top),
-            });
-        } else {
-            let current_key = self.render_key(viewport);
-            for page in &self.visible_pages {
-                if page.frame.revision.pdf != self.tab().revision
-                    || !same_render_view(page.frame.key, current_key)
-                {
-                    return Err(unavailable());
-                }
-                pages.push(ScreenshotPage {
-                    frame: &page.frame,
-                    placement: page.placement,
-                    row: page.top.saturating_sub(viewport.top),
-                });
-            }
-        }
-        Ok(pages)
+            })
+            .collect())
     }
 
     fn finish_forward(&mut self, error: Option<String>) {
-        if let Some(mut pending) = self.navigation.forward.take() {
-            if error.is_none() {
-                let path = fs::canonicalize(&pending.request.pdf)
-                    .unwrap_or_else(|_| self.session.tabs[self.session.active_tab].path.clone());
-                if let Some(endpoint) = pending.request.inverse_search {
-                    self.navigation.source_maps.insert(path.clone(), endpoint);
-                } else {
-                    self.navigation.source_maps.remove(&path);
-                }
-                if pending.request.best_guess {
-                    self.navigation.best_guess.insert(path);
-                } else {
-                    self.navigation.best_guess.remove(&path);
-                }
-            }
-            pending
-                .reply
-                .finish_with_token(error, self.focus_token.as_deref());
+        let Some(mut pending) = self.navigation.forward.take() else {
+            return;
+        };
+        // The terminal flush, status output and queued frames can outlast the
+        // previous poll. Recheck at the point where we send the success reply.
+        let error = error.or_else(|| pending.check_live().err().map(|e| e.to_string()));
+        if !pending
+            .reply
+            .finish_with_token(error, self.focus_token.as_deref())
+        {
+            return;
+        }
+        let path = self.tab().path.clone();
+        if let Some(endpoint) = pending.request.inverse_search {
+            self.navigation.source_maps.insert(path.clone(), endpoint);
+        } else {
+            self.navigation.source_maps.remove(&path);
+        }
+        if pending.request.best_guess {
+            self.navigation.best_guess.insert(path);
+        } else {
+            self.navigation.best_guess.remove(&path);
         }
     }
 
@@ -2599,18 +2508,10 @@ impl App {
             let Some(pending) = self.navigation.forward.as_ref() else {
                 return Ok(());
             };
-            if pending.reply.disconnected()? {
-                return Err(io::Error::other("forward-search client disconnected").into());
-            }
-            if Instant::now() >= pending.deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "forward frame submission timed out",
-                )
-                .into());
-            }
-            pending.check_revision()?;
-            if pending.stage == ForwardStage::AwaitingFrame || self.session.pending_open.is_some() {
+            pending.check_live()?;
+            if matches!(pending.stage, ForwardStage::AwaitingFrame(_))
+                || self.session.pending_open.is_some()
+            {
                 return Ok(());
             }
             let pdf = fs::canonicalize(&pending.request.pdf)?;
@@ -2629,7 +2530,7 @@ impl App {
             let mut pending = self.navigation.forward.take().unwrap();
             match self.apply_forward_request(&pending.request, index, output) {
                 Ok(()) => {
-                    pending.stage = ForwardStage::AwaitingFrame;
+                    pending.stage = ForwardStage::AwaitingFrame(self.tab().document_id);
                     self.navigation.forward = Some(pending);
                 }
                 Err(error) => {
@@ -4719,47 +4620,41 @@ impl App {
             self.refresh_visible_matches(output)?;
         }
         let submitted = self.navigation.flash.as_ref().and_then(|flash| {
-            let matches = |rendered: &Frame| {
-                rendered.key.document_id == flash.document_id
-                    && rendered.key.page == flash.page
-                    && rendered.revision.pdf == flash.revision
-                    && rendered.flash.is_some()
-            };
             if flash.positioning_pending || self.pending_vertical_scroll != 0 {
                 return None;
             }
-            if self.continuous_view() {
-                self.visible_pages
-                    .iter()
-                    .find(|page| matches(&page.frame))
-                    .and_then(|page| page.frame.flash.clone())
-            } else {
-                matches(frame).then(|| frame.flash.clone()).flatten()
-            }
+            let page = self.submitted_pages(viewport).iter().find(|page| {
+                page.frame.key.document_id == flash.document_id
+                    && page.frame.key.page == flash.page
+                    && page.frame.revision.pdf == flash.revision
+            })?;
+            let crop = page.placement.crop.unwrap_or(kitty::Crop {
+                x: 0,
+                y: 0,
+                width: page.frame.width,
+                height: page.frame.height,
+            });
+            Some((page.frame.flash.clone()?, crop))
         });
-        if let Some(highlight) = submitted {
+        if let Some((highlight, crop)) = submitted {
             let flash = self.navigation.flash.as_mut().unwrap();
             flash.expires_at.get_or_insert_with(|| {
                 Instant::now() + Duration::from_millis(self.viewer.flash_duration_ms)
             });
-            let error = self
-                .navigation
-                .forward
-                .as_ref()
-                .and_then(|pending| pending.check_revision().err())
-                .map(|error| error.to_string())
-                .or_else(|| {
-                    highlight
-                        .error
-                        .as_ref()
-                        .map(|error| format!("word highlight failed: {error}"))
-                });
-            if self
-                .navigation
-                .forward
-                .as_ref()
-                .is_some_and(|pending| pending.stage == ForwardStage::AwaitingFrame)
+            if let Some(pending) = self.navigation.forward.as_ref()
+                && pending.stage == ForwardStage::AwaitingFrame(flash.document_id)
             {
+                let error = if let Some(error) = &highlight.error {
+                    Some(format!("word highlight failed: {error}"))
+                } else if !pending.is_plain_open()
+                    && !highlight
+                        .pixel_bounds
+                        .is_some_and(|bounds| target_intersects_crop(bounds, crop))
+                {
+                    Some("forward target is outside the displayed page crop".to_owned())
+                } else {
+                    None
+                };
                 if error.is_none() {
                     if let Some(warning) = self
                         .navigation
@@ -5426,15 +5321,13 @@ impl App {
         self.navigation.next_request_id = request_id.wrapping_add(1);
         // Only word-precise queries use the cell's glyph point.
         let cell = cell.filter(|_| self.viewer.word_precision);
+        self.worker
+            .page_cell(frame.revision, request_id, pixel.0, pixel.1, cell, key);
         self.navigation.inverse = Some(PendingInverse {
             revision: frame.revision,
             operation: crate::process::Operation::default(),
             document_id: key.document_id,
-            page: key.page,
             request_id,
-            glyph: self
-                .worker
-                .page_cell(frame.revision, request_id, pixel.0, pixel.1, cell, key),
         });
         self.draw_status(output, viewport, "inverse search: resolving location...")?;
         Ok(())
@@ -5442,38 +5335,28 @@ impl App {
 
     fn receive_page_point(
         &mut self,
-        click: SynctexClick,
+        request_id: u64,
+        result: Result<crate::pdf::ResolvedClick, String>,
         output: &mut impl Write,
     ) -> Result<(), AppError> {
-        let Some(pending) = self.navigation.inverse.take() else {
+        let Some(pending) = self
+            .navigation
+            .inverse
+            .take_if(|pending| pending.request_id == request_id)
+        else {
             return Ok(());
         };
-        if pending.document_id != click.document_id
-            || pending.page != click.page
-            || pending.request_id != click.request_id
-        {
-            self.navigation.inverse = Some(pending);
-            return Ok(());
-        }
         let result = (|| -> io::Result<()> {
             pending.operation.check()?;
-            if pending.revision != click.revision {
-                return Err(io::Error::other("stale hit-test revision"));
-            }
-            let resolved = click.result.map_err(io::Error::other)?;
+            let click = result.map_err(io::Error::other)?;
             let index = self
-                .tab_index(click.document_id)
+                .tab_index(pending.document_id)
                 .ok_or_else(|| io::Error::other("clicked document closed"))?;
             self.navigation.worker.submit(InverseTask {
-                request_id: pending.request_id,
+                request_id,
                 path: self.session.tabs[index].path.clone(),
                 revision: pending.revision,
-                page: pending.page,
-                click: resolved,
-                glyph: pending
-                    .glyph
-                    .as_ref()
-                    .and_then(|glyph| glyph.get().copied()),
+                click,
                 word_precision: self.viewer.word_precision,
                 radius: self.viewer.source_context_lines as u32,
                 editor: self.editor.clone(),
@@ -6163,10 +6046,10 @@ mod tests {
         draw_picker, draw_search_picker, draw_theme_picker, filter_document_links, filter_outline,
         filter_theme_indices, link_at_cell, link_picker_focus_for_key, link_picker_label,
         link_picker_link_at_position, link_picker_list_area, link_picker_panes,
-        link_picker_visible_height, next_link_picker_layout, numbered_tab_index,
-        outline_start_index, picker_color, picker_navigation_index, picker_rect,
-        render_timing_status, reordered_tab_index, restore_link_picker_split, search_target_page,
-        show_link_picker_split, stale_status_row, stepped_zoom, synchronized_output, tab_bar_spans,
+        link_picker_visible_height, next_link_picker_layout, numbered_tab_index, picker_color,
+        picker_navigation_index, picker_rect, preceding_outline_index, render_timing_status,
+        reordered_tab_index, restore_link_picker_split, search_target_page, show_link_picker_split,
+        stale_status_row, stepped_zoom, synchronized_output, tab_bar_spans,
         update_link_number_selection, write_clipboard_osc52,
     };
     use crate::config::LinkPickerLayout;
@@ -6345,7 +6228,7 @@ mod tests {
         app.begin_inverse_search(padding, &mut Vec::new()).unwrap();
         assert!(app.navigation.inverse.is_none());
         app.begin_inverse_search(mouse, &mut Vec::new()).unwrap();
-        assert_eq!(app.navigation.inverse.as_ref().unwrap().page, 1);
+        assert!(app.navigation.inverse.is_some());
     }
 
     #[test]
@@ -6536,7 +6419,7 @@ mod tests {
         app.begin_inverse_at(key, (80, 60), None, viewport, &mut output)
             .unwrap();
         let inverse = app.navigation.inverse.as_ref().unwrap();
-        assert_eq!(inverse.page, 1);
+        assert_eq!(inverse.document_id, key.document_id);
         assert_eq!(inverse.revision, revision);
 
         app.navigation.inverse = None;
@@ -6639,6 +6522,150 @@ mod tests {
         assert_eq!(app.tab().scroll_y, 20);
     }
 
+    fn pending_forward(app: &mut super::App, page: u32) -> std::os::unix::net::UnixStream {
+        let (reply, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let tab = app.tab();
+        let (document_id, revision) = (tab.document_id, tab.revision);
+        app.navigation.forward = Some(super::PendingForward {
+            request: crate::synctex::ForwardRequest {
+                pdf: tab.path.clone(),
+                revision,
+                page: page + 1,
+                h: 10.0,
+                v: 20.0,
+                width: 10.0,
+                height: 10.0,
+                word: None,
+                inverse_search: None,
+                best_guess: true,
+                warning: None,
+            },
+            reply: crate::ipc::ForwardReply::new(reply),
+            deadline: Instant::now() + crate::ipc::FORWARD_TIMEOUT,
+            stage: super::ForwardStage::AwaitingFrame(document_id),
+        });
+        app.navigation.flash = Some(super::PendingFlash {
+            document_id,
+            revision,
+            page,
+            positioning_pending: false,
+            expires_at: None,
+        });
+        client
+    }
+
+    #[test]
+    fn forward_reply_requires_a_live_visible_target() {
+        struct ReplaceOnFlush<'a>(&'a std::path::Path);
+        impl Write for ReplaceOnFlush<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                fs::write(self.0, b"zibble")
+            }
+        }
+        // The first page is cropped to [0, 80) × [0, 200).
+        for (case, bounds, success) in [
+            ("outside", (90, 100, 10, 20), false),
+            ("cropped", (10, 20, 200, 205), false),
+            ("edge", (79, 79, 199, 199), true),
+            ("overlap", (-5, 0, 10, 20), true),
+            ("open", (-20, -20, -10, -10), true),
+            ("point", (-20, -20, -10, -10), false),
+            ("expired", (10, 20, 10, 20), false),
+            ("changed", (10, 20, 10, 20), false),
+        ] {
+            let (mut app, viewport, file) = continuous_app();
+            app.viewer.continuous_scroll = false;
+            app.tab_mut().scroll_y = 0;
+            let mut frame =
+                continuous_frame(app.page_key(0, viewport), app.tab().watcher.accepted, true);
+            std::sync::Arc::get_mut(&mut frame)
+                .unwrap()
+                .flash
+                .as_mut()
+                .unwrap()
+                .pixel_bounds = Some(bounds);
+            let client = pending_forward(&mut app, 0);
+            let pending = app.navigation.forward.as_mut().unwrap();
+            match case {
+                "expired" => pending.deadline = Instant::now(),
+                "open" | "point" => {
+                    // The adapter's plain open and a source-map point at the same origin.
+                    let mut payload = serde_json::json!({
+                        "pdf": file.path(), "revision": pending.request.revision,
+                        "page": 1, "h": 0, "v": 0, "width": 0, "height": 0,
+                        "best_guess": true,
+                    });
+                    if case == "point" {
+                        payload["inverse_search"] = "/synthetic.map".into();
+                    }
+                    pending.request =
+                        crate::synctex::parse_forward_request(&payload.to_string()).unwrap();
+                }
+                _ => {}
+            }
+            if case == "changed" {
+                app.draw_frame(&frame, viewport, &mut ReplaceOnFlush(file.path()))
+                    .unwrap();
+            } else {
+                app.draw_frame(&frame, viewport, &mut Vec::new()).unwrap();
+            }
+            let reply: serde_json::Value = serde_json::from_reader(client).unwrap();
+            assert_eq!(reply["ok"], success, "{case}: {reply}");
+            assert_eq!(!app.navigation.best_guess.is_empty(), success, "{case}");
+        }
+    }
+
+    #[test]
+    fn forward_reply_checks_the_submitted_neighbor_crop() {
+        let (mut app, viewport, _file) = continuous_app();
+        let frame = app.visible_pages[0].frame.clone();
+        // Only the top 50 pixels of the second page were submitted.
+        let client = pending_forward(&mut app, 1);
+        app.draw_frame(&frame, viewport, &mut Vec::new()).unwrap();
+        let reply: serde_json::Value = serde_json::from_reader(client).unwrap();
+        assert_eq!(reply["ok"], false, "{reply}");
+    }
+
+    #[test]
+    fn forward_reply_waits_for_its_document() {
+        let (mut app, viewport, _file) = continuous_app();
+        app.viewer.continuous_scroll = false;
+        let key = app.page_key(0, viewport);
+        let frame = continuous_frame(key, app.tab().watcher.accepted, true);
+        let mut client = pending_forward(&mut app, 0);
+        app.navigation.forward.as_mut().unwrap().stage =
+            super::ForwardStage::AwaitingFrame(key.document_id + 1);
+        app.draw_frame(&frame, viewport, &mut Vec::new()).unwrap();
+        assert_eq!(
+            std::io::Read::read(&mut client, &mut [0])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(app.navigation.best_guess.is_empty());
+    }
+
+    #[test]
+    fn failed_forward_write_cannot_publish_inverse_settings() {
+        let (mut app, _, _file) = continuous_app();
+        let client = pending_forward(&mut app, 0);
+        app.navigation
+            .forward
+            .as_mut()
+            .unwrap()
+            .request
+            .inverse_search = Some("/synthetic.map".into());
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(client);
+        app.finish_forward(None);
+        assert!(app.navigation.best_guess.is_empty());
+        assert!(app.navigation.source_maps.is_empty());
+    }
+
     #[test]
     fn routine_forward_assumption_preserves_coarse_word_status() {
         let assumption = "assuming saved source is unchanged since compilation";
@@ -6668,32 +6695,8 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .word_precise = precise;
-            let (reply, _client) = std::os::unix::net::UnixStream::pair().unwrap();
-            app.navigation.forward = Some(super::PendingForward {
-                request: crate::synctex::ForwardRequest {
-                    pdf: file.path().to_owned(),
-                    revision: revision.pdf,
-                    page: 1,
-                    h: 10.0,
-                    v: 20.0,
-                    width: 10.0,
-                    height: 10.0,
-                    word: None,
-                    inverse_search: None,
-                    best_guess: false,
-                    warning: Some(warning.into()),
-                },
-                reply: crate::ipc::ForwardReply::new(reply),
-                deadline: Instant::now() + crate::ipc::FORWARD_TIMEOUT,
-                stage: super::ForwardStage::AwaitingFrame,
-            });
-            app.navigation.flash = Some(super::PendingFlash {
-                document_id: key.document_id,
-                revision: revision.pdf,
-                page: 0,
-                positioning_pending: false,
-                expires_at: None,
-            });
+            let _client = pending_forward(&mut app, 0);
+            app.navigation.forward.as_mut().unwrap().request.warning = Some(warning.into());
             app.draw_frame(&frame, viewport, &mut Vec::new()).unwrap();
             let status = String::from_utf8_lossy(&app.status_line);
             assert!(status.contains(&format!("{label} {warning}")), "{status}");
@@ -6801,6 +6804,70 @@ mod tests {
             assert!(tab.cache.is_empty());
             assert!(app.navigation.flash.is_none());
         }
+    }
+
+    #[test]
+    fn active_reload_rebuilds_picker_rows_from_the_replaced_outline() {
+        use std::sync::Arc;
+        let (mut app, viewport, _file) = continuous_app();
+        app.canvas_viewport = Some(viewport);
+        let outline = |page| {
+            vec![OutlineItem {
+                title: "zib".into(),
+                label: "zib".into(),
+                page,
+                depth: 0,
+            }]
+        };
+        let link = DocumentLink {
+            source_page: 1,
+            source_top_ratio: 0.1,
+            ordinal: 0,
+            label: "zog".into(),
+            source_context: None,
+            reference_context: None,
+            target: LinkTarget::Uri("https://example.invalid/zog".into()),
+        };
+        app.tab_mut().outline = Arc::new(outline(0));
+        app.link_picker = Some(LinkPickerState::new(0));
+        app.ensure_link_index();
+        app.tab_mut().link_index.links.push(link.clone());
+        let picker = app.link_picker.as_ref().unwrap();
+        let stale = picker.rows(LinkPickerDocument::from_tab(app.tab()));
+        let search = SearchPickerState::new(0);
+        assert!(
+            search
+                .display_rows(&app.tab().search, &app.tab().outline)
+                .is_empty()
+        );
+        app.search_picker = Some(search);
+
+        let (document_id, fingerprint) = (app.tab().document_id, app.tab().watcher.accepted);
+        app.session.pending_open = Some(super::session::PendingOpen::Reload {
+            document_id,
+            fingerprint,
+        });
+        // Only the stopped test renderer's final page request fails.
+        let reload = app.finish_open(document_id, 2, outline(2), fingerprint, &mut Vec::new());
+        assert!(
+            matches!(reload, Err(super::AppError::Renderer(_))),
+            "{reload:?}"
+        );
+        assert!(app.search_picker.is_none());
+        // The replacement index finds the same link under the new outline.
+        app.tab_mut().link_index.links.push(link);
+        let tab = app.tab();
+        let rows = app
+            .link_picker
+            .as_ref()
+            .unwrap()
+            .rows(LinkPickerDocument::from_tab(tab));
+        assert!(!Arc::ptr_eq(&stale, &rows));
+        assert_ne!(rows.display, stale.display);
+        assert_eq!(
+            rows.display,
+            super::link_picker_display_rows(&tab.link_index.links, &[0], &tab.outline)
+        );
     }
 
     #[test]
@@ -8136,6 +8203,7 @@ mod tests {
             super::link_picker_display_rows(&links, &[0, 1], &outline)
         );
 
+        // Outlines are replaced only with a document reset.
         let replacement_outline = vec![OutlineItem {
             title: "zib".into(),
             label: "zib".into(),
@@ -8143,6 +8211,7 @@ mod tests {
             depth: 0,
         }];
         let mut document = LinkPickerDocument::new(&links, &replacement_outline);
+        state.reset_for_document(0);
         let replaced_outline = state.rows(document);
         assert!(!Arc::ptr_eq(&appended, &replaced_outline));
         assert_ne!(appended.display, replaced_outline.display);
@@ -8660,16 +8729,18 @@ mod tests {
     }
 
     #[test]
-    fn outline_start_index_selects_nearest_preceding_entry() {
+    fn preceding_outline_index_selects_nearest_preceding_entry() {
         let items = outline_fixture();
 
-        assert_eq!(outline_start_index(&items, 0), 0);
-        assert_eq!(outline_start_index(&items, 6), 1);
-        assert_eq!(outline_start_index(&items, 20), 2);
+        assert_eq!(preceding_outline_index(&items, 0), Some(0));
+        assert_eq!(preceding_outline_index(&items, 6), Some(1));
+        assert_eq!(preceding_outline_index(&items, 20), Some(2));
+        assert_eq!(preceding_outline_index(&items[1..], 3), None);
+        assert_eq!(preceding_outline_index(&[], 3), None);
     }
 
     #[test]
-    fn outline_start_index_prefers_the_closest_page_over_tree_order() {
+    fn preceding_outline_index_prefers_the_closest_page_over_tree_order() {
         let items: Vec<_> = [0, 8, 2, 8]
             .into_iter()
             .map(|page| OutlineItem {
@@ -8680,9 +8751,9 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(outline_start_index(&items[..3], 8), 1);
-        assert_eq!(outline_start_index(&items[..3], 5), 2);
-        assert_eq!(outline_start_index(&items, 9), 3);
+        assert_eq!(preceding_outline_index(&items[..3], 8), Some(1));
+        assert_eq!(preceding_outline_index(&items[..3], 5), Some(2));
+        assert_eq!(preceding_outline_index(&items, 9), Some(3));
     }
 
     #[test]
@@ -9850,6 +9921,68 @@ mod tests {
         assert_eq!(super::badge_glyph_size(3), 8);
         assert_eq!(super::badge_glyph_size(10), 8);
         assert_eq!(super::badge_glyph_size(18), 16);
+    }
+
+    #[test]
+    fn ordered_visible_matches_reject_stale_batches_before_publication() {
+        let (mut app, viewport, file) = continuous_app();
+        let first = app.visible_pages[0].frame.key;
+        let second = app.visible_pages[1].frame.key;
+        assert!(!app.tab().cache.contains_key(&second));
+        let revision = app.visible_pages[0].frame.revision;
+        let make = |key, char_index, top| crate::pdf::VisibleMatch {
+            key,
+            char_index,
+            rects: vec![PageLinkRect {
+                left: 20,
+                right: 35,
+                top,
+                bottom: top + 8,
+            }],
+            hit: (0, 0),
+            anchor: (0, 0),
+            next_char: None,
+        };
+        app.label_query = Some("z".into());
+        app.label_request_id = 2;
+        app.flash_font = Some(crate::screenshot::FlashFont::load("monospace").unwrap());
+        let valid = vec![
+            make(first, 1, 150),
+            make(first, 2, 10), // cropped
+            make(first, 3, 170),
+            make(second, 4, 20),
+        ];
+        app.receive_visible_matches(first.document_id, 1, revision, valid, &mut Vec::new())
+            .unwrap();
+        assert_eq!(
+            app.label_matches
+                .iter()
+                .map(|m| m.visible.char_index)
+                .collect::<Vec<_>>(),
+            [1, 3, 4]
+        );
+        assert!(app.label_matches.iter().all(|m| m.visible.hit != (0, 0)));
+        let overlay = app.label_overlay_id.unwrap();
+
+        let mut wrong = second;
+        wrong.zoom += 1;
+        fs::write(file.path(), b"qib").unwrap();
+        let changed = crate::synctex::DocumentRevision::read(file.path()).unwrap();
+        for (request, rev, key) in [
+            (1, revision, wrong),
+            (1, changed, second),
+            (0, revision, second),
+        ] {
+            let batch = vec![make(first, 5, 150), make(key, 6, 20)];
+            let mut output = Vec::new();
+            app.receive_visible_matches(first.document_id, request, rev, batch, &mut output)
+                .unwrap();
+            assert!(output.is_empty());
+            assert_eq!(app.label_overlay_id, Some(overlay));
+            assert_eq!(app.label_matches[0].visible.char_index, 1);
+        }
+        app.submitted_key = None;
+        assert!(app.label_overlay_pixels(viewport).unwrap().is_none());
     }
 
     #[test]

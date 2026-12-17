@@ -41,7 +41,7 @@ impl Coordinator {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ForwardStage {
     AwaitingDocument,
-    AwaitingFrame,
+    AwaitingFrame(DocumentId),
 }
 pub(crate) struct PendingForward {
     pub request: synctex::ForwardRequest,
@@ -50,8 +50,30 @@ pub(crate) struct PendingForward {
     pub stage: ForwardStage,
 }
 impl PendingForward {
-    pub fn check_revision(&self) -> io::Result<()> {
-        self.request.revision.check(&self.request.pdf)
+    pub fn check_live(&self) -> io::Result<()> {
+        if self.reply.disconnected()? {
+            return Err(io::Error::other("forward-search client disconnected"));
+        }
+        self.request.revision.check(&self.request.pdf)?;
+        if std::time::Instant::now() >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "forward frame submission timed out",
+            ));
+        }
+        Ok(())
+    }
+
+    // open_pdf in the Neovim adapter sends the page-one origin without
+    // a source target, including when opening as a fallback.
+    pub fn is_plain_open(&self) -> bool {
+        let r = &self.request;
+        r.page == 1
+            && r.best_guess
+            && (r.h, r.v, r.width, r.height) == (0.0, 0.0, 0.0, 0.0)
+            && r.word.is_none()
+            && r.inverse_search.is_none()
+            && r.warning.is_none()
     }
 }
 pub(crate) struct PendingFlash {
@@ -64,11 +86,9 @@ pub(crate) struct PendingFlash {
 
 pub(crate) struct PendingInverse {
     pub document_id: DocumentId,
-    pub page: u32,
     pub request_id: u64,
     pub revision: DocumentRevision,
     pub operation: Operation,
-    pub glyph: Option<crate::pdf::CellGlyph>,
 }
 impl Drop for PendingInverse {
     fn drop(&mut self) {
@@ -79,10 +99,7 @@ pub(crate) struct InverseTask {
     pub request_id: u64,
     pub path: PathBuf,
     pub revision: DocumentRevision,
-    pub page: u32,
     pub click: ResolvedClick,
-    /// The clicked cell's glyph point, for word-precise cell clicks.
-    pub glyph: Option<synctex::InversePoint>,
     pub word_precision: bool,
     pub radius: u32,
     pub editor: Editor,
@@ -108,13 +125,10 @@ impl InverseTask {
         } else {
             None
         };
-        let point = synctex::InversePoint {
-            page: self.page + 1,
-            ..if self.inverse_search.is_some() {
-                self.click.typst
-            } else {
-                self.click.synctex
-            }
+        let point = if self.inverse_search.is_some() {
+            self.click.typst
+        } else {
+            self.click.synctex
         };
         let mut result = if let Some(endpoint) = &self.inverse_search {
             crate::typst::resolve_inverse(endpoint, self.revision.pdf, point, &self.operation)?
@@ -134,11 +148,7 @@ impl InverseTask {
             // A point inside the cell's selected glyph may only add that word's
             // precise match; otherwise the raw pointer keeps the line anchor.
             let glyph = word
-                .and(self.glyph)
-                .map(|glyph| synctex::InversePoint {
-                    page: point.page,
-                    ..glyph
-                })
+                .and(self.click.glyph)
                 .and_then(|glyph| resolve(glyph).ok())
                 .filter(|result| result.location.precise);
             match glyph {
@@ -292,7 +302,6 @@ mod tests {
                 request_id,
                 path: self.path.clone(),
                 revision: DocumentRevision::read(&self.path).unwrap(),
-                page: 0,
                 click: ResolvedClick {
                     synctex: crate::synctex::InversePoint {
                         page: 1,
@@ -307,8 +316,8 @@ mod tests {
                         page_height_pt: 600.,
                     },
                     text: Ok(None),
+                    glyph: None,
                 },
-                glyph: None,
                 word_precision: false,
                 radius: 4,
                 editor: Editor::Socket {
@@ -642,7 +651,6 @@ mod tests {
             request_id: 1,
             revision: DocumentRevision::read(&path).unwrap(),
             path,
-            page: forward.page - 1,
             click: ResolvedClick {
                 synctex: crate::synctex::InversePoint {
                     page: forward.page,
@@ -657,8 +665,8 @@ mod tests {
                     page_height_pt: 792.,
                 },
                 text: Err("unsupported glyph encoding".into()),
+                glyph: None,
             },
-            glyph: None,
             word_precision: true,
             radius: 4,
             editor: Editor::None,

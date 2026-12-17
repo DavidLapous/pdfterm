@@ -335,9 +335,10 @@ impl ForwardReply {
         self.finish_with_token(error, None);
     }
 
-    pub fn finish_with_token(&mut self, error: Option<String>, viewer_token: Option<&str>) {
+    /// True only for an OK reply fully written and half-closed locally.
+    pub fn finish_with_token(&mut self, error: Option<String>, viewer_token: Option<&str>) -> bool {
         let Some(mut stream) = self.0.take() else {
-            return;
+            return false;
         };
         let error = error.map(truncate_reply_error);
         let reply = ReplyBody {
@@ -354,7 +355,9 @@ impl ForwardReply {
         })();
         if let Err(error) = result {
             eprintln!("pdfterm: forward reply failed: {error}");
+            return false;
         }
+        reply.ok
     }
 }
 
@@ -637,7 +640,9 @@ mod tests {
         for error in [None, Some("render failed".to_owned())] {
             let (mut client, server) = UnixStream::pair().unwrap();
             let mut reply = ForwardReply::new(server);
-            reply.finish_with_token(error, Some("launched-viewer"));
+            let ok = error.is_none();
+            assert_eq!(reply.finish_with_token(error, Some("launched-viewer")), ok);
+            assert!(!reply.finish_with_token(None, None));
             let mut payload = String::new();
             client.read_to_string(&mut payload).unwrap();
             let response: Reply = serde_json::from_str(&payload).unwrap();
@@ -646,6 +651,13 @@ mod tests {
                 response.ok.then_some("launched-viewer")
             );
         }
+    }
+
+    #[test]
+    fn failed_local_write_does_not_count_as_an_acknowledgement() {
+        let (client, server) = UnixStream::pair().unwrap();
+        drop(client);
+        assert!(!ForwardReply::new(server).finish_with_token(None, None));
     }
 
     #[test]

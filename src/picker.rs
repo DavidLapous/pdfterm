@@ -806,7 +806,7 @@ pub(super) fn pick_outline(
 ) -> Result<Option<u32>, AppError> {
     let mut matcher = nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT);
     let mut buffer = Vec::new();
-    let start_index = outline_start_index(items, current_page);
+    let start_index = preceding_outline_index(items, current_page).unwrap_or(0);
     run_filtered_modal_picker(
         output,
         interrupt,
@@ -828,16 +828,15 @@ pub(super) fn pick_outline(
     )
 }
 
-/// Selects the entry with the closest destination at or before
-/// `current_page`, preferring the last one in tree order on ties.
-pub(super) fn outline_start_index(items: &[OutlineItem], current_page: u32) -> usize {
-    items
+/// The entry with the closest destination at or before `page`, preferring the
+/// last one in tree order on ties.
+pub(super) fn preceding_outline_index(outline: &[OutlineItem], page: u32) -> Option<usize> {
+    outline
         .iter()
         .enumerate()
-        .filter(|(_, item)| item.page <= current_page)
+        .filter(|(_, item)| item.page <= page)
         .max_by_key(|(_, item)| item.page)
         .map(|(index, _)| index)
-        .unwrap_or(0)
 }
 
 fn filter_outline_with(
@@ -1155,10 +1154,10 @@ pub(super) fn append_search_picker_display_rows(
     let mut previous_section = start_index
         .checked_sub(1)
         .and_then(|prev| matches.get(prev))
-        .and_then(|result| link_picker_section_index(outline, result.page));
+        .and_then(|result| preceding_outline_index(outline, result.page));
     for (offset, result) in matches[start_index..].iter().enumerate() {
         let index = start_index + offset;
-        let section = link_picker_section_index(outline, result.page);
+        let section = preceding_outline_index(outline, result.page);
         if section != previous_section {
             if let Some(section) = section {
                 rows.push(SearchPickerDisplayRow::Section(section));
@@ -1615,7 +1614,7 @@ pub(super) fn link_picker_display_rows(
     let mut previous_page = None;
     for (ordinal, index) in filtered.iter().copied().enumerate() {
         let link = &links[index];
-        let section = link_picker_section_index(outline, link.source_page);
+        let section = preceding_outline_index(outline, link.source_page);
         if section != previous_section {
             if let Some(section) = section {
                 rows.push(LinkPickerDisplayRow::Section(section));
@@ -1667,15 +1666,6 @@ pub(super) fn link_picker_link_at_position(
 
 pub(super) fn link_picker_list_area(area: Rect, geometry: LinkPickerGeometry) -> Rect {
     side_picker_areas(area, geometry, true).3[1]
-}
-
-pub(super) fn link_picker_section_index(outline: &[OutlineItem], page: u32) -> Option<usize> {
-    outline
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item.page <= page)
-        .max_by_key(|(index, item)| (item.page, *index))
-        .map(|(index, _)| index)
 }
 
 fn ruled_heading_line(

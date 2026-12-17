@@ -296,11 +296,10 @@ pub struct ResolvedClick {
     /// Preserve the existing compiler-service wire convention for Typst.
     pub typst: crate::synctex::InversePoint,
     pub text: Result<Option<(String, usize)>, String>,
+    /// `synctex` moved inside the glyph selected under a clicked terminal cell;
+    /// see `cell_glyph_point`.
+    pub glyph: Option<crate::synctex::InversePoint>,
 }
-
-/// `synctex` moved inside the glyph selected under a clicked terminal cell,
-/// filled before the click's `PagePoint` reply; see `cell_glyph_point`.
-pub(crate) type CellGlyph = Arc<OnceLock<crate::synctex::InversePoint>>;
 
 /// SyncTeX uses the compiler's original paper height and an absolute x coordinate,
 /// not the rendered page's height or CropBox origin. A nonzero MediaBox origin
@@ -388,6 +387,8 @@ impl SourcePageCoordinates {
     }
 }
 
+// Rendered frames dominate; every other message is small.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum WorkerMessage {
     Ready {
@@ -402,10 +403,7 @@ pub enum WorkerMessage {
         revision: DocumentRevision,
     },
     PagePoint {
-        document_id: DocumentId,
-        page: u32,
         request_id: u64,
-        revision: DocumentRevision,
         result: Result<ResolvedClick, String>,
     },
     OpenError {
@@ -488,12 +486,10 @@ enum WorkerCommand {
         request_id: u64,
     },
     PagePoint {
-        document_id: DocumentId,
-        page: u32,
         request_id: u64,
         x: u32,
         y: u32,
-        cell: Option<(PixelRect, CellGlyph)>,
+        cell: Option<PixelRect>,
         key: RenderKey,
         revision: DocumentRevision,
     },
@@ -783,7 +779,7 @@ impl RenderWorker {
     }
 
     /// `page_point` for a pointer at `(x, y)` inside a clicked cell's visible
-    /// source pixels; returns the cell's glyph point slot.
+    /// source pixels; the reply carries the cell's glyph point.
     pub(crate) fn page_cell(
         &self,
         revision: DocumentRevision,
@@ -792,12 +788,8 @@ impl RenderWorker {
         y: u32,
         cell: Option<PixelRect>,
         key: RenderKey,
-    ) -> Option<CellGlyph> {
-        let glyph = cell.map(|_| CellGlyph::default());
-        let cell = cell.zip(glyph.clone());
+    ) {
         let _ = self.command_tx.send(WorkerCommand::PagePoint {
-            document_id: key.document_id,
-            page: key.page,
             revision,
             request_id,
             x,
@@ -805,7 +797,6 @@ impl RenderWorker {
             cell,
             key,
         });
-        glyph
     }
 
     pub fn flash(
@@ -1124,8 +1115,6 @@ fn run_worker(
                     continue;
                 }
                 WorkerTask::Command(WorkerCommand::PagePoint {
-                    document_id,
-                    page,
                     request_id,
                     x,
                     y,
@@ -1133,9 +1122,10 @@ fn run_worker(
                     key,
                     revision,
                 }) => {
+                    let page = key.page;
                     let result = (|| -> Result<ResolvedClick, String> {
                         let loaded = documents
-                            .get_mut(&document_id)
+                            .get_mut(&key.document_id)
                             .ok_or("hit-test document is closed")?;
                         if loaded.revision != revision {
                             return Err("hit-test document revision is no longer loaded".into());
@@ -1158,16 +1148,11 @@ fn run_worker(
                             &rendered,
                             pdf_x.value,
                             pdf_y.value,
-                            cell.as_ref()
-                                .and_then(|(cell, _)| page_cell_bounds(&rendered, &config, *cell)),
+                            cell.and_then(|cell| page_cell_bounds(&rendered, &config, cell)),
                             &mut loaded.font_cache,
                         );
                         let coordinates = SourcePageCoordinates::for_page(&rendered)?;
-                        if let Some(((_, slot), (x, y))) =
-                            cell.zip(text.as_ref().ok().and_then(|text| text.as_ref()?.2))
-                        {
-                            let _ = slot.set(coordinates.inverse_point(page + 1, x, y)?);
-                        }
+                        let glyph = text.as_ref().ok().and_then(|text| text.as_ref()?.2);
                         Ok(ResolvedClick {
                             synctex: coordinates.inverse_point(
                                 page + 1,
@@ -1182,17 +1167,14 @@ fn run_worker(
                                 pdf_x.value,
                                 pdf_y.value,
                             )?,
+                            glyph: glyph
+                                .map(|(x, y)| coordinates.inverse_point(page + 1, x, y))
+                                .transpose()?,
                             text: text
                                 .map(|text| text.map(|(context, offset, _)| (context, offset))),
                         })
                     })();
-                    send(WorkerMessage::PagePoint {
-                        document_id,
-                        page,
-                        request_id,
-                        revision,
-                        result,
-                    })?;
+                    send(WorkerMessage::PagePoint { request_id, result })?;
                     continue;
                 }
                 WorkerTask::Command(WorkerCommand::Flash {
@@ -1584,10 +1566,11 @@ fn run_worker(
                     }
                     highlight
                 });
+            // Paint and acknowledge the same projection. Only paint gets padding.
             let flash_rectangle = flash
                 .as_ref()
-                .filter(|highlight| highlight.error.is_none())
-                .map(|highlight| &highlight.rect);
+                .and_then(|highlight| highlight.pixel_bounds)
+                .map(|bounds| padded_pixel_rect(width, height, bounds));
             let has_overlays = search_rectangles.is_some()
                 || (request.key.link_mode && !links.is_empty())
                 || !selected_link_rectangles.is_empty()
@@ -1634,15 +1617,7 @@ fn run_worker(
                     );
                 }
                 if let Some(rect) = flash_rectangle {
-                    apply_search_highlights(
-                        &page,
-                        &config,
-                        width,
-                        height,
-                        raw_rgba,
-                        std::slice::from_ref(rect),
-                        [255, 0, 0],
-                    );
+                    blend_highlight_rectangle(raw_rgba, width, height, rect, [255, 0, 0]);
                 }
                 started.elapsed()
             });
@@ -2833,6 +2808,57 @@ pub fn synctex_edit_batch(
     output.flush().map_err(|error| error.to_string())
 }
 
+/// Exact SyncTeX direct-marker occurrences at one PDF point, separate from the
+/// ranked navigation used by the viewer and `synctex_edit_batch`.
+///
+/// `page` is one-based. `(pdf_x, pdf_y)` is an absolute, bottom-up point in the
+/// page's unrotated original PDF user space, as PDFium page coordinates report
+/// it once the displayed crop and rotation are undone. It is not a displayed or
+/// screen pixel, and no CropBox or MediaBox origin is subtracted. The compiler
+/// paper height comes from the original MediaBox, as for every other SyncTeX query.
+///
+/// Only records whose marker equals the parser's quantized point and whose
+/// owner box contains it are returned. There is no glyph hit test, visible-page
+/// clipping, nearest fallback, editor dispatch or word inference, so an empty
+/// result is ordinary. An f32 point can be coarser than the sidecar's scaled
+/// points, so some marker cells cannot be addressed exactly. Each occurrence
+/// names its effective SyncTeX source link
+/// (input tag, file, line and optional compiler column). It does not identify the
+/// printed glyph or a source byte.
+///
+/// An error is returned if the PDF/SyncTeX revision metadata changes between
+/// opening the PDF and the end of the query. Metadata detects ordinary file
+/// changes. The caller must supply a PDF and sidecar from the same build.
+pub fn synctex_direct_at_pdf_point(
+    pdf: &Path,
+    library: Option<&Path>,
+    page: u32,
+    pdf_x: f32,
+    pdf_y: f32,
+    operation: &crate::process::Operation,
+) -> Result<Vec<crate::synctex::DirectOccurrence>, String> {
+    let page_index = page
+        .checked_sub(1)
+        .and_then(|index| i32::try_from(index).ok())
+        .ok_or("page number is outside PDFium's one-based range")?;
+    let revision = DocumentRevision::read(pdf).map_err(|error| error.to_string())?;
+    let point = {
+        let pdfium = load_pdfium(library)?;
+        let document = pdfium
+            .load_pdf_from_file(pdf, None)
+            .map_err(|error| format!("could not open {}: {error}", pdf.display()))?;
+        let pdf_page = document
+            .pages()
+            .get(page_index)
+            .map_err(|error| format!("could not load page {page}: {error}"))?;
+        SourcePageCoordinates::for_page(&pdf_page)?.inverse_point(page, pdf_x, pdf_y)?
+    };
+    let occurrences = crate::synctex::resolve_inverse_direct(pdf, point, operation)
+        .map_err(|error| error.to_string())?;
+    revision.check(pdf).map_err(|error| error.to_string())?;
+    Ok(occurrences)
+}
+
 /// PDFium may expose either Unicode scalars or separate UTF-16 surrogate units.
 /// Both halves of a pair must select the same UTF-8 glyph, including at the
 /// neighborhood boundary. Invalid units are errors, never adjacent-glyph jumps.
@@ -3610,15 +3636,16 @@ pub(crate) fn select_forward_line_candidate(
     pdf: &Path,
     candidates: &[ForwardCandidate],
     page_hint: &ForwardWord,
-    anchor: ForwardCandidate,
+    anchor_index: usize,
     library: Option<&Path>,
-) -> Result<ForwardCandidate, String> {
+) -> Result<usize, String> {
+    let anchor_page = candidates[anchor_index].page;
     if page_hint.words.is_empty()
         || candidates
             .iter()
-            .all(|candidate| candidate.page == anchor.page)
+            .all(|candidate| candidate.page == anchor_page)
     {
-        return Ok(anchor);
+        return Ok(anchor_index);
     }
     let pdfium = load_pdfium(library)?;
     let document = pdfium
@@ -3626,18 +3653,17 @@ pub(crate) fn select_forward_line_candidate(
         .map_err(|error| format!("could not open {}: {error}", pdf.display()))?;
     let pages = u32::try_from(document.pages().len())
         .map_err(|_| "PDFium returned a negative page count".to_string())?;
-    let (page, _) = forward_overlay_page(&document, pages, anchor.page, candidates, page_hint);
+    let (page, _) = forward_overlay_page(&document, pages, anchor_page, candidates, page_hint);
     if page == 0 || page > pages {
         return Err("selected SyncTeX page is outside the PDF".into());
     }
     candidates
         .iter()
-        .find(|candidate| {
+        .position(|candidate| {
             candidate.page == page
                 && (candidate.rect.right > candidate.rect.left
                     || candidate.rect.bottom > candidate.rect.top)
         })
-        .copied()
         .ok_or_else(|| "selected SyncTeX page has no usable compiler line geometry".into())
 }
 
@@ -3883,7 +3909,8 @@ fn apply_search_highlights(
     color: [u8; 3],
 ) {
     for rectangle in rectangles {
-        if let Some(rect) = padded_pixel_rect(page, config, width, height, *rectangle) {
+        if let Some(bounds) = page_rect_pixel_bounds(page, config, *rectangle) {
+            let rect = padded_pixel_rect(width, height, bounds);
             blend_highlight_rectangle(rgba, width, height, rect, color);
         }
     }
@@ -4484,19 +4511,16 @@ fn page_cell_bounds(page: &PdfPage, config: &PdfRenderConfig, cell: PixelRect) -
 }
 
 fn padded_pixel_rect(
-    page: &PdfPage,
-    config: &PdfRenderConfig,
     width: u32,
     height: u32,
-    bounds: SearchRect,
-) -> Option<PixelRect> {
-    let (left, right, top, bottom) = page_rect_pixel_bounds(page, config, bounds)?;
-    Some(PixelRect {
-        left: left.saturating_sub(1).clamp(0, width as i32) as u32,
-        right: right.saturating_add(2).clamp(0, width as i32) as u32,
-        top: top.saturating_sub(1).clamp(0, height as i32) as u32,
-        bottom: bottom.saturating_add(2).clamp(0, height as i32) as u32,
-    })
+    (left, right, top, bottom): (i32, i32, i32, i32),
+) -> PixelRect {
+    PixelRect {
+        left: (left as i64 - 1).clamp(0, width as i64) as u32,
+        right: (right as i64 + 2).clamp(0, width as i64) as u32,
+        top: (top as i64 - 1).clamp(0, height as i64) as u32,
+        bottom: (bottom as i64 + 2).clamp(0, height as i64) as u32,
+    }
 }
 
 fn page_rect_to_pixels(
@@ -4506,7 +4530,8 @@ fn page_rect_to_pixels(
     height: u32,
     bounds: PdfRect,
 ) -> Option<PixelRect> {
-    padded_pixel_rect(page, config, width, height, search_rect(bounds))
+    let pixels = page_rect_pixel_bounds(page, config, search_rect(bounds))?;
+    Some(padded_pixel_rect(width, height, pixels))
 }
 
 fn blend_outlined_rectangle(
@@ -4971,6 +4996,140 @@ mod tests {
     }
 
     #[test]
+    fn synctex_direct_marker_takes_absolute_original_point_on_cropped_and_rotated_pages() {
+        let _native = super::pdfium_test_lock();
+        use crate::process::Operation;
+        use pdfium_render::prelude::{PdfPoints, PdfRenderConfig};
+        use std::{fmt::Write, process::Command, time::Duration};
+
+        // The V-e font kern is a SyncTeX `x` marker at (150bp+1sp, 125bp+2sp
+        // below the paper top). The parser truncates the query to a scaled-point
+        // cell, and these are the cells reached by the next f32 points past
+        // 150bp and, through `pdf_y`, past 125bp from the top.
+        let body = "\\setbox0=\\hbox{V}\\noindent\\kern\\dimexpr50bp+1sp-\\wd0\\relax \
+                    Vexlor quandip.\\par\n";
+        let cases = [
+            "/Rotate 0",
+            "/Rotate 90 /CropBox [20 30 380 570]",
+            "/Rotate 180 /CropBox [40 60 390 590] /MediaBox [20 30 420 630]",
+            "/Rotate 270 /CropBox [20 30 380 570]",
+        ];
+        let directory = tempfile::tempdir().unwrap();
+        let mut tex = String::from(
+            "\\documentclass{article}\n\
+             \\usepackage[paperwidth=400bp,paperheight=600bp,margin=100bp]{geometry}\n\
+             \\setlength\\topskip{\\dimexpr25bp+2sp\\relax}\n\
+             \\pagestyle{empty}\n\
+             \\begin{document}\n",
+        );
+        let mut sources = Vec::with_capacity(cases.len());
+        for (index, attributes) in cases.iter().enumerate() {
+            let input = directory.path().join(format!("direct-{index}.tex"));
+            std::fs::write(&input, body).unwrap();
+            sources.push(input.canonicalize().unwrap());
+            writeln!(
+                tex,
+                "\\pdfpageattr{{{attributes}}}\\input{{direct-{index}.tex}}\\newpage"
+            )
+            .unwrap();
+        }
+        tex.push_str("\\end{document}\n");
+        std::fs::write(directory.path().join("direct.tex"), &tex).unwrap();
+        let output = crate::process::output(
+            Command::new("pdflatex")
+                .current_dir(directory.path())
+                .args([
+                    "-interaction=nonstopmode",
+                    "-halt-on-error",
+                    "-synctex=1",
+                    "direct.tex",
+                ]),
+            &Operation::new(Duration::from_secs(30)),
+        )
+        .expect("pdflatex is required for real coordinate regressions");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        let pdf = directory.path().join("direct.pdf");
+        let operation = Operation::new(Duration::from_secs(30));
+        let query = |page, x, y| {
+            super::synctex_direct_at_pdf_point(&pdf, None, page, x, y, &operation).unwrap()
+        };
+        let x = f32::from_bits(150f32.to_bits() + 1);
+        let y = f32::from_bits(475f32.to_bits() - 1);
+        let pdfium = super::load_pdfium(None).unwrap();
+        let document = pdfium.load_pdf_from_file(&pdf, None).unwrap();
+        let config = PdfRenderConfig::new()
+            .set_target_width(400)
+            .set_target_height(600);
+        let mut missed_after_device_conversion = 0;
+        for (index, source) in sources.iter().enumerate() {
+            let page = index as u32 + 1;
+            // The same absolute point on every page: no crop, rotation or
+            // MediaBox origin enters it, and the paper height stays 600bp.
+            let hits = query(page, x, y);
+            assert_eq!(hits.len(), 1, "{}: {hits:?}", cases[index]);
+            assert_eq!((hits[0].page, hits[0].line), (page, 1), "{}", cases[index]);
+            assert_eq!(
+                std::path::Path::new(&hits[0].file).canonicalize().unwrap(),
+                *source,
+                "{}",
+                cases[index]
+            );
+
+            // The same native page/config can map back to a different raw cell
+            // after rounding to integer device pixels.
+            let native_page = document.pages().get(index as i32).unwrap();
+            let (device_x, device_y) = native_page
+                .points_to_pixels(PdfPoints::new(x), PdfPoints::new(y), &config)
+                .unwrap();
+            let (round_x, round_y) = native_page
+                .pixels_to_points(device_x, device_y, &config)
+                .unwrap();
+            let cell = super::PixelRect {
+                left: device_x as u32,
+                right: (device_x + 4) as u32,
+                top: device_y as u32,
+                bottom: (device_y + 7) as u32,
+            };
+            let bounds = super::page_cell_bounds(&native_page, &config, cell).unwrap();
+            let observed = [(0, 0), (0, 7), (4, 0), (4, 7)].map(|(dx, dy)| {
+                let (x, y) = native_page
+                    .pixels_to_points(device_x + dx, device_y + dy, &config)
+                    .unwrap();
+                (x.value, y.value)
+            });
+            let mut xs = observed.map(|(x, _)| x);
+            let mut ys = observed.map(|(_, y)| y);
+            xs.sort_by(f32::total_cmp);
+            ys.sort_by(f32::total_cmp);
+            assert_eq!((bounds.left().value, bounds.right().value), (xs[0], xs[3]));
+            assert_eq!((bounds.bottom().value, bounds.top().value), (ys[0], ys[3]));
+            let round_hits = query(page, round_x.value, round_y.value);
+            if round_hits.is_empty() {
+                missed_after_device_conversion += 1;
+            } else {
+                assert_eq!(round_hits, hits, "{}", cases[index]);
+            }
+        }
+        assert!(missed_after_device_conversion > 0);
+        // A CropBox-relative point is not original user space.
+        assert!(query(2, x - 20.0, y - 30.0).is_empty());
+    }
+
+    #[test]
+    fn paper_height_flip_can_lose_a_nonzero_coordinate() {
+        let coordinates = super::SourcePageCoordinates { height: 1.0 };
+        let small = 2.0f32.powi(-26);
+        let flipped = coordinates.flip_y(small).unwrap();
+        assert_eq!(flipped, 1.0);
+        assert_eq!(coordinates.flip_y(flipped).unwrap(), 0.0);
+    }
+
+    #[test]
     fn synctex_worker_points_and_highlights_follow_original_paper_geometry() {
         let _native = super::pdfium_test_lock();
         use crate::{
@@ -5120,19 +5279,59 @@ mod tests {
                         bottom: 100.0,
                     },
                 };
+                // A point-only entry precedes the anchor on its page.
+                let empty_first = synctex::ForwardCandidate {
+                    rect: super::SearchRect {
+                        right: anchor.rect.left,
+                        bottom: anchor.rect.top,
+                        ..anchor.rect
+                    },
+                    ..anchor
+                };
+                let overlay_hint = synctex::ForwardWord {
+                    words: ["OverlayTwoNeedle", "distinctive"].map(String::from).into(),
+                    selected: 0,
+                };
                 let selected = super::select_forward_line_candidate(
                     &pdf,
-                    &[anchor, empty_later],
-                    &synctex::ForwardWord {
-                        words: ["OverlayTwoNeedle", "distinctive"].map(String::from).into(),
-                        selected: 0,
-                    },
-                    anchor,
+                    &[empty_first, anchor, empty_later],
+                    &overlay_hint,
+                    1,
                     None,
                 )
                 .unwrap();
-                assert_eq!(selected.page, anchor.page);
-                assert_eq!(selected.rect, anchor.rect);
+                assert_eq!(selected, 1);
+                // The first usable entry on the kept page wins over the anchor.
+                let earlier = synctex::ForwardCandidate {
+                    rect: super::SearchRect {
+                        left: 72.0,
+                        right: 144.0,
+                        top: 60.0,
+                        bottom: 72.0,
+                    },
+                    ..anchor
+                };
+                let selected = super::select_forward_line_candidate(
+                    &pdf,
+                    &[empty_first, earlier, anchor, empty_later],
+                    &overlay_hint,
+                    2,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(selected, 1);
+                let selected = super::select_forward_line_candidate(
+                    &pdf,
+                    &[empty_first, anchor, empty_later],
+                    &synctex::ForwardWord {
+                        words: Vec::new(),
+                        selected: 0,
+                    },
+                    1,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(selected, 1);
             }
             for (fit, zoom) in [
                 (super::FitMode::Page, 100),
@@ -5179,6 +5378,7 @@ mod tests {
                     panic!("missing coordinate inverse point");
                 };
                 let click = result.unwrap();
+                assert!(click.glyph.is_none(), "{click:?}");
                 assert!((click.synctex.x - pdf_x).abs() < 1.0, "{click:?}");
                 assert!(
                     (click.synctex.y_from_top - (600.0 - pdf_y)).abs() < 1.0,
@@ -5200,9 +5400,7 @@ mod tests {
                         request_id: 1,
                         path: pdf.clone(),
                         revision,
-                        page: index as u32,
                         click,
-                        glyph: None,
                         word_precision: true,
                         radius: 4,
                         editor: Editor::None,
@@ -5469,9 +5667,7 @@ mod tests {
                     request_id,
                     path: pdf.clone(),
                     revision,
-                    page: 0,
                     click,
-                    glyph: None,
                     word_precision: true,
                     radius: 4,
                     editor: Editor::None,
@@ -5681,8 +5877,7 @@ mod tests {
                 assert_eq!(raw.location.line, if y < 145.0 { 6 } else { 7 }, "{case}");
 
                 request_id += 1;
-                let glyph =
-                    worker.page_cell(revision, request_id, center.0, center.1, Some(cell), key);
+                worker.page_cell(revision, request_id, center.0, center.1, Some(cell), key);
                 let super::WorkerMessage::PagePoint { result, .. } = worker
                     .message_rx
                     .recv_timeout(Duration::from_secs(15))
@@ -5691,7 +5886,6 @@ mod tests {
                     panic!("missing cell inverse point: {case}");
                 };
                 let click = result.unwrap();
-                let glyph = glyph.and_then(|glyph| glyph.get().copied());
                 let (context, offset) = click.text.clone().unwrap().unwrap();
                 assert!(
                     context
@@ -5699,8 +5893,13 @@ mod tests {
                         .any(|(start, _)| (start..start + 8).contains(&offset)),
                     "{case}: hit {offset} in {context:?}"
                 );
-                // SyncTeX and the compiler service keep the raw pointer.
-                assert_eq!(glyph.is_some(), snapped, "{case}");
+                // The glyph point keeps the click's page and original paper
+                // height; SyncTeX and the compiler service keep the raw pointer.
+                assert_eq!(
+                    click.glyph.map(|glyph| (glyph.page, glyph.page_height_pt)),
+                    snapped.then_some((index as u32 + 1, 792.0)),
+                    "{case}"
+                );
                 assert!((click.synctex.x - raw_x.value).abs() < 0.01, "{case}");
                 assert!(
                     (click.synctex.y_from_top - (792.0 - raw_y.value)).abs() < 0.01,
@@ -5718,12 +5917,11 @@ mod tests {
                             request_id,
                             path: pdf.clone(),
                             revision,
-                            page: index as u32,
                             click: super::ResolvedClick {
                                 text: click.text.clone(),
+                                glyph,
                                 ..click
                             },
-                            glyph,
                             word_precision,
                             radius: 4,
                             editor: Editor::None,
@@ -5743,13 +5941,13 @@ mod tests {
                     (inverse.line, inverse.byte_column, inverse.precise)
                 };
                 assert_eq!(
-                    resolve(glyph, true),
+                    resolve(click.glyph, true),
                     (line, byte.unwrap_or(0), byte.is_some()),
                     "{case}"
                 );
                 // Line-only navigation keeps the raw pointer's line.
                 assert_eq!(
-                    resolve(glyph, false),
+                    resolve(click.glyph, false),
                     (raw.location.line, 0, false),
                     "{case}"
                 );
@@ -6290,15 +6488,22 @@ mod tests {
                 changed.3 = changed.3.max(y + 1);
             }
         }
-        assert_eq!(
-            changed,
-            (
-                expected.0.saturating_sub(1).clamp(0, painted.width as i32) as u32,
-                expected.1.saturating_add(2).clamp(0, painted.width as i32) as u32,
-                expected.2.saturating_sub(1).clamp(0, painted.height as i32) as u32,
-                expected.3.saturating_add(2).clamp(0, painted.height as i32) as u32,
-            )
+        let rect = super::PixelRect {
+            left: expected.0.saturating_sub(1).clamp(0, painted.width as i32) as u32,
+            right: expected.1.saturating_add(2).clamp(0, painted.width as i32) as u32,
+            top: expected.2.saturating_sub(1).clamp(0, painted.height as i32) as u32,
+            bottom: expected.3.saturating_add(2).clamp(0, painted.height as i32) as u32,
+        };
+        assert_eq!(changed, (rect.left, rect.right, rect.top, rect.bottom));
+        let mut reference = before;
+        super::blend_highlight_rectangle(
+            &mut reference,
+            painted.width,
+            painted.height,
+            rect,
+            [255, 0, 0],
         );
+        assert!(after == reference, "unexpected flash pixels");
         close_test_worker(&worker, revision);
     }
 
