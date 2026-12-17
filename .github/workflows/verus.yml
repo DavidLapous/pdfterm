@@ -33,18 +33,13 @@ jobs:
       - name: Verify the viewer and the locked SyncTeX integration
         shell: bash
         run: |
-          source=$(python3 - <<'PY'
-          import tomllib
-
-          with open("Cargo.lock", "rb") as lock:
-              packages = tomllib.load(lock)["package"]
-          print(next(package["source"] for package in packages if package["name"] == "synctex-parser"))
-          PY
-          )
+          # The published crate records its source revision but omits proof scripts.
+          manifest=$(cargo metadata --locked --format-version 1 |
+            jq -er '.packages[] | select(.name == "synctex-parser") | .manifest_path')
+          revision=$(jq -er '.git.sha1' "$(dirname "$manifest")/.cargo_vcs_info.json")
           parser="$RUNNER_TEMP/synctex-parser"
           git init -q "$parser"
-          url=${source#git+}
-          git -C "$parser" fetch --quiet --depth=1 "${url%%[?#]*}" "${source##*#}"
+          git -C "$parser" fetch --quiet --depth=1 https://github.com/DavidLapous/synctex-parser.git "$revision"
           git -C "$parser" checkout --quiet --detach FETCH_HEAD
 
           verus="$RUNNER_TEMP/verus-x86-linux/verus"
