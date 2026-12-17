@@ -1,0 +1,53 @@
+name: Verus
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Verus and its Rust toolchain
+        shell: bash
+        env:
+          GH_TOKEN: "${{ github.token }}"
+        run: |
+          release=$(gh api repos/verus-lang/verus/releases/latest)
+          tag=$(jq -er '.tag_name' <<< "$release")
+          url=$(jq -er '.assets[] | select(.name | endswith("-x86-linux.zip")) | .browser_download_url' <<< "$release")
+          toolchain=$(curl -fsSL "https://raw.githubusercontent.com/verus-lang/verus/refs/tags/$tag/rust-toolchain.toml" |
+            python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["toolchain"]["channel"])')
+          printf 'Verus %s, Rust %s\n' "$tag" "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal
+          curl -fsSL "$url" -o "$RUNNER_TEMP/verus.zip"
+          unzip -q "$RUNNER_TEMP/verus.zip" -d "$RUNNER_TEMP"
+      - name: Verify the viewer and the locked SyncTeX integration
+        shell: bash
+        run: |
+          source=$(python3 - <<'PY'
+          import tomllib
+
+          with open("Cargo.lock", "rb") as lock:
+              packages = tomllib.load(lock)["package"]
+          print(next(package["source"] for package in packages if package["name"] == "synctex-parser"))
+          PY
+          )
+          parser="$RUNNER_TEMP/synctex-parser"
+          git init -q "$parser"
+          url=${source#git+}
+          git -C "$parser" fetch --quiet --depth=1 "${url%%[?#]*}" "${source##*#}"
+          git -C "$parser" checkout --quiet --detach FETCH_HEAD
+
+          verus="$RUNNER_TEMP/verus-x86-linux/verus"
+          python3 proofs/verify-visible.py --verus "$verus"
+          python3 "$parser/proofs/verify-direct-boundaries.py" --verus "$verus" --pdfterm "$PWD" --negative-controls
+          python3 "$parser/proofs/verify-pdfterm-hit.py" --verus "$verus" --pdfterm "$PWD" --negative-controls
