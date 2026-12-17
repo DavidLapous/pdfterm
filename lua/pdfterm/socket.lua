@@ -188,7 +188,9 @@ local function document_context(location)
     or type(warning) == 'string' and #warning <= 4096 and not warning:find('%z')
 end
 
-function M.listen(path, on_location)
+-- on_rejected(message) reports an on_location failure after the viewer's reply;
+-- the listener itself reports transport and protocol failures.
+function M.listen(path, on_location, on_rejected)
   local parent = assert(vim.uv.fs_lstat(vim.fs.dirname(path)))
   assert(
     parent.type == 'directory' and parent.uid == vim.uv.getuid() and bit.band(parent.mode, 63) == 0,
@@ -254,7 +256,7 @@ function M.listen(path, on_location)
     count = count + 1
     local timer = assert(vim.uv.new_timer())
     local chunks, size, done = {}, 0, false
-    local function finish(message)
+    local function finish(message, report)
       if done then return end
       done = true
       clients[finish] = nil
@@ -264,23 +266,27 @@ function M.listen(path, on_location)
       if not client:is_closing() then client:close() end
       if message and not (closed and message == 'editor stopped') then
         vim.schedule(function()
-          vim.notify('pdfterm inverse search: ' .. message, vim.log.levels.ERROR)
+          if report then
+            report(message)
+          else
+            vim.notify('pdfterm inverse search: ' .. message, vim.log.levels.ERROR)
+          end
         end)
       end
     end
     clients[finish] = true
     -- One reply, after dispatch: success means the callback placed the cursor.
     -- A failed write means the viewer already gave up on this request.
-    local function respond(failure)
+    local function respond(failure, report)
       if done then return end
       -- Like the viewer's own replies, 512 characters fit 4096 bytes once escaped.
       local reply = failure and vim.fn.strchars(failure) > 512
           and vim.fn.strcharpart(failure, 0, 512) .. '…'
         or failure
       local sent = client:write(vim.json.encode({ ok = failure == nil, error = reply }), function()
-        finish(failure)
+        finish(failure, report)
       end)
-      if not sent then finish(failure) end
+      if not sent then finish(failure, report) end
     end
     timer:start(1000, 0, function()
       finish('request timed out')
@@ -314,7 +320,7 @@ function M.listen(path, on_location)
             respond('invalid inverse-search JSON location')
           else
             local call_ok, call_error = pcall(on_location, location)
-            respond(not call_ok and tostring(call_error) or nil)
+            respond(not call_ok and tostring(call_error) or nil, on_rejected)
           end
         end)
       else

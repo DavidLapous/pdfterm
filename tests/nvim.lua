@@ -941,14 +941,21 @@ local ok, failure = xpcall(function()
   assert(#attach_errors == 1 and attach_errors[1].message:find('PdfTermForwardSplit', 1, true),
     'attach-only forward did not report exactly one viewer-unavailable error')
   focused = nil
+  -- The launch token is its 16 random bytes in lowercase hexadecimal.
+  local random = vim.uv.random
+  vim.uv.random = function(size, ...)
+    return size == 16 and string.char(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 171, 255) or random(size, ...)
+  end
   vim.cmd('PdfTermForward')
   wait(function()
     return #requests == 9 and focused == 'viewer'
   end)
+  vim.uv.random = random
   assert(
     launches == 1 and requests[9].page == 1,
     'default forward did not launch and focus its viewer'
   )
+  assert(viewer_token == '000102030405060708090a0b0c0dabff', tostring(viewer_token))
   focused = nil
   adapter.forward_search(pdf, vim.json.encode(requests[1]), { kind = 'ghostty', id = 'source' })
   wait(function()

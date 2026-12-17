@@ -4,15 +4,18 @@ vim.opt.runtimepath:prepend(vim.fn.getcwd())
 local directory = assert(vim.uv.fs_mkdtemp(vim.fn.getcwd() .. '/.nvim-inverse-window-XXXXXX'))
 
 local ok, failure = xpcall(function()
-  -- Hermetic configuration: no user pdfterm config, sockets or focus bridge.
-  local stub = directory .. '/print-config'
+  -- Hermetic configuration: no user pdfterm config or focus bridge; the
+  -- inverse listener and log stay in this directory.
+  local stub, endpoint, log_file = directory .. '/print-config', directory .. '/editor.sock', directory .. '/pdfterm.log'
   vim.fn.writefile({
     '#!/bin/sh',
-    [[printf '%s' '{"nvim":{},"editor":{"transport":"none","path":""},"forward_socket":""}']],
+    "printf '%s' " .. vim.fn.shellescape(vim.json.encode({
+      nvim = vim.empty_dict(), editor = { transport = 'socket', path = endpoint }, forward_socket = '',
+    })),
   }, stub)
   assert(vim.uv.fs_chmod(stub, 448))
   local pdfterm = require('pdfterm')
-  pdfterm.setup({ executable = stub, session = 'inverse-window', focus_on_inverse = false })
+  pdfterm.setup({ executable = stub, session = 'inverse-window', focus_on_inverse = false, log_file = log_file })
   -- Only :hide, never 'hidden', may keep a replaced modified buffer.
   vim.o.hidden = false
 
@@ -242,14 +245,52 @@ local ok, failure = xpcall(function()
   assert(not called and tostring(error):find('moved the inverse-search cursor', 1, true), tostring(error))
   assert(vim.deep_equal(vim.api.nvim_win_get_cursor(editor), { 1, 0 }))
 
-  -- 9. Once the editor is exiting, the callback fails before moving anything.
+  -- 9. Through the real listener the viewer receives that rejection, logged and
+  -- shown once as an error; only a cursor the autocmd keeps logs a success.
+  local notify, notices = vim.notify, {}
+  vim.notify = function(message, level) notices[#notices + 1] = { message = message, level = level } end
+  -- Forwarding starts the listener; this configuration has no viewer to forward to.
+  pdfterm.forward_search(target, '{}', { kind = 'zorp', id = 'snoot' })
+  assert(vim.wait(5000, function() return vim.uv.fs_lstat(endpoint) ~= nil end, 10), 'inverse listener did not start')
+  reset()
+  editor = vim.api.nvim_get_current_win()
+  vim.cmd('split')
+  pane = terminal(false)
+  moved = vim.api.nvim_create_autocmd('WinEnter', {
+    callback = function()
+      if vim.api.nvim_get_current_buf() == target_buffer then vim.api.nvim_win_set_cursor(0, { 1, 0 }) end
+    end,
+  })
+  local function deliver(line, byte)
+    local before, reply = #vim.fn.readfile(log_file), nil
+    notices = {}
+    vim.api.nvim_set_current_win(pane.window)
+    require('pdfterm.socket').request(endpoint, vim.json.encode({ file = target, line = line, byte_column = byte, precise = true }),
+      function(failure) reply = failure or false end, 2000)
+    assert(vim.wait(3000, function() return reply ~= nil end, 5), 'inverse reply timed out')
+    vim.wait(20, function() return false end)
+    return reply, vim.list_slice(vim.fn.readfile(log_file), before + 1)
+  end
+  local reply, logged = deliver(1, 0)
+  assert(reply == false and #logged == 1 and logged[1]:find('[INFO]', 1, true) and #notices == 0,
+    vim.inspect({ reply, logged, notices }))
+  reply, logged = deliver(2, 5)
+  vim.api.nvim_del_autocmd(moved)
+  vim.notify = notify
+  intact(pane)
+  assert(reply and reply:find('pdfterm: window events moved the inverse-search cursor', 1, true), tostring(reply))
+  assert(#logged == 1 and logged[1]:find('[ERROR]', 1, true) and logged[1]:find(reply, 1, true), vim.inspect(logged))
+  assert(#notices == 1 and notices[1].level == vim.log.levels.ERROR and notices[1].message:find(reply, 1, true),
+    vim.inspect(notices))
+
+  -- 10. Once the editor is exiting, the callback fails before moving anything.
   reset()
   vim.api.nvim_exec_autocmds('VimLeavePre', {})
   called, error = pcall(pdfterm._inverse, { file = target, line = 2, byte_column = 5, precise = true })
   assert(not called and tostring(error):find('editor is exiting', 1, true), tostring(error))
   assert(vim.api.nvim_get_current_buf() ~= target_buffer, 'exiting editor showed the source')
 
-  print('inverse window regressions passed: unlocked/locked terminal, tab-preferring reuse, special-only split, float, WinEnter and BufLeave redirect, moved cursor, exit')
+  print('inverse window regressions passed: unlocked/locked terminal, tab-preferring reuse, special-only split, float, WinEnter and BufLeave redirect, moved cursor, listener log, exit')
 end, debug.traceback)
 
 vim.fn.delete(directory, 'rf')
