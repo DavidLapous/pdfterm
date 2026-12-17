@@ -5753,7 +5753,10 @@ mod tests {
         let trazzles = rows.lines().nth(5).unwrap().find("trazzles").unwrap();
         let directory = tempfile::tempdir().unwrap();
         let mut tex = String::from(
-            "\\documentclass{article}\n\\setlength{\\textwidth}{330pt}\n\\begin{document}\n",
+            "\\documentclass[letterpaper]{article}\n\
+             \\pdfpagewidth=\\paperwidth\n\
+             \\pdfpageheight=\\paperheight\n\
+             \\setlength{\\textwidth}{330pt}\n\\begin{document}\n",
         );
         let mut sources = Vec::with_capacity(pages.len());
         for (index, (rotation, boxes)) in pages.iter().enumerate() {
